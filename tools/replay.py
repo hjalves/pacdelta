@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pacdelta import client, server  # noqa: E402
+from pacdelta import client, server
 
 REPOS = ("core", "extra", "multilib")
 
@@ -70,7 +70,10 @@ def main():
         publish(out, snap)
         total, requests, full = sync(out, prev, cache)
         rows.append((total, requests, full))
-        print(f"{prev.name} -> {snap.name}: {total / 1024:7.0f} KiB in {requests:4} requests (full {full / 1024:.0f} KiB)", flush=True)
+        print(
+            f"{prev.name} -> {snap.name}: {total / 1024:7.0f} KiB in {requests:4} requests (full {full / 1024:.0f} KiB)",
+            flush=True,
+        )
     n = len(rows)
     print(
         f"average: {sum(r[0] for r in rows) / n / 1024:.0f} KiB in {sum(r[1] for r in rows) / n:.0f} requests "

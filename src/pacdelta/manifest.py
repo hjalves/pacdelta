@@ -18,8 +18,8 @@ by splitting its local database, and a new dictionary doesn't change them.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
 from compression import zstd
+from dataclasses import asdict, dataclass, field
 
 from .db import ID_LENGTH, Chunking, content_id
 

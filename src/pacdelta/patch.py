@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import json
 import struct
-from dataclasses import asdict, dataclass
 from compression import zstd
 from compression.zstd import CompressionParameter, DecompressionParameter, ZstdDict
+from dataclasses import asdict, dataclass
 
 from .tar import NO_OWNER, TarError, iter_entries, with_owner
 

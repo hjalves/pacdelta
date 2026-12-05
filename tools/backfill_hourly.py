@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pacdelta.server import Store, log, write_atomic  # noqa: E402
+from pacdelta.server import Store, log, write_atomic
 
 DEFAULT_BASE = "https://pub.archpkg.org/archlinux-hourly/"
 NAME = re.compile(r"^(\d{8}-\d{4})\.([a-z0-9-]+)\.x86_64\.db$")

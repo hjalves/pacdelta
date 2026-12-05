@@ -6,8 +6,11 @@ official x86_64 Arch Linux repositories are supported.
 
 - **`pacdelta-server`** fetches the official databases, splits them into
   content-addressed buckets and publishes them as static files.
-- **`pacdelta-client`** downloads only the buckets it doesn't already have
-  (it works out which ones it has by splitting its current local databases),
+  For recent versions it also publishes small binary patches to the current
+  one.
+- **`pacdelta-client`** applies a patch from its version when there is one;
+  otherwise it downloads only the buckets it doesn't already have (it works
+  out which ones it has by splitting its current local databases). It
   rebuilds the database and checks that it is byte-for-byte identical to the
   official file (SHA-256) before installing it. If anything doesn't match, it
   downloads the full database from a regular mirror instead.
@@ -55,6 +58,16 @@ the hot list to split its local database the same way.
 Buckets are compressed with a zstd dictionary trained on `desc` files, which
 the client downloads once and caches.
 
+### Patches
+
+For each of the last 48 versions of a database, the server publishes a zstd
+patch (`--patch-from`) to the current version, between the uncompressed
+archives with the owner fields cleared. A client one version behind
+downloads ~10 KiB for `extra` in a single request, instead of a ~70 KiB
+manifest plus a few dozen buckets. Patches are only kept to the current
+version; a client without one (too old, or a version the server never saw)
+falls back to the buckets.
+
 ### Published layout
 
     index.json                          small; what clients poll
@@ -62,8 +75,10 @@ the client downloads once and caches.
     objects/<dict>/<id[:2]>/<id>.zst    buckets, compressed with dictionary <dict>
     dicts/<id>.zdict                    zstd dictionaries
     hot/<id>.zst                        hot lists
+    patches/<repo>/<from>-<to>.pdp      patches between versions (by SHA-256)
 
-Everything except `index.json` is immutable. IDs are truncated SHA-256 hashes
+Everything except `index.json` is immutable (patches are deleted once
+their target is no longer current). IDs are truncated SHA-256 hashes
 of the uncompressed content.
 
 ### Results
@@ -71,14 +86,16 @@ of the uncompressed content.
 Replaying real history through the server and client (`tools/replay.py`,
 `tools/replay_hourly.py`), for `core` + `extra` + `multilib`:
 
-| client syncs | downloaded per day | requests per day | full databases |
+| client syncs (hourly data, Dec 1–4) | downloaded per day | requests per day | full databases |
 |---|---|---|---|
-| daily (14 days, Nov 20 – Dec 4) | ~400 KiB | ~290 | ~9 MiB |
-| every 24 h (hourly data, Dec 1–4) | 482 KiB | 401 | 8.9 MiB |
-| every 6 h | 710 KiB | 427 | 35 MiB |
-| every hour | 2135 KiB | 965 | 173 MiB |
+| every hour | 669 KiB | 46 | 173 MiB |
+| every 6 h | 329 KiB | 10 | 35 MiB |
+| every 24 h | 297 KiB | 3 | 8.9 MiB |
 
-For frequent syncs most of the cost is the manifest (~70 KiB for `extra`).
+All of these updates were done with patches. With buckets only, the same
+clients downloaded 2135, 710 and 482 KiB/day in 965, 427 and 401 requests.
+See [docs/findings.md](docs/findings.md) for the measurements behind the
+design.
 
 ## Usage
 
@@ -115,6 +132,27 @@ are outdated (exit status 0 if any are).
 The client takes pacman's database lock while it replaces the databases, and
 sets their modification time to the official Last-Modified, so a later
 `pacman -Sy` against a normal mirror doesn't download them again.
+
+Run as root, the client caches the dictionary and hot list in
+`/var/cache/pacdelta`; as a normal user, in `~/.cache/pacdelta`. It also
+reuses other copies of the databases it finds: checkupdates' temporary
+databases (also those of the user who ran `sudo`) and `/var/lib/pacman/sync`
+(`--seed DIR` to name others, `--no-seed` to turn this off). A copy is used
+as is only if its checksum is the one the server publishes, otherwise only as
+a starting point for patches and buckets; the result is always verified.
+
+### With checkupdates
+
+`pacdelta-checkupdates` is a drop-in replacement for `checkupdates` (from
+pacman-contrib), with the same options and environment. It refreshes the
+official repositories in checkupdates' temporary database with pacdelta, then
+runs `checkupdates --nosync` (or a normal sync, if other repositories are
+configured; pacman then skips the databases pacdelta refreshed, as they are
+not modified). If pacdelta fails, it runs plain `checkupdates`.
+
+    pacdelta-checkupdates        # no root needed
+    sudo pacdelta-client sync    # copies the databases just checked, no download
+    sudo pacman -Su
 
 ## Development
 

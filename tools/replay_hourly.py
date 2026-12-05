@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pacdelta import client, server  # noqa: E402
+from pacdelta import client, server
 
 REPOS = ("core", "extra", "multilib")
 NAME = re.compile(r"(\d{8}-\d{4})\.(core|extra|multilib)\.x86_64\.db$")
@@ -37,9 +37,7 @@ def main():
     out, start, hourly = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     intervals = [int(h) for h in sys.argv[4:]] or [1, 6, 24]
 
-    events = sorted(
-        (parse_time(m.group(1)), m.group(2), p) for p in hourly.iterdir() if (m := NAME.match(p.name))
-    )
+    events = sorted((parse_time(m.group(1)), m.group(2), p) for p in hourly.iterdir() if (m := NAME.match(p.name)))
     first = events[0][0].replace(minute=0)
     last = events[-1][0]
     work = out.parent / f"{out.name}-hourly-clients"
@@ -50,8 +48,16 @@ def main():
         dbpath.mkdir(parents=True)
         for r in REPOS:
             shutil.copy(start / f"{r}.db", dbpath / f"{r}.db")
-        clients[h] = {"dbpath": dbpath, "cache": work / f"every-{h}h" / "cache", "bytes": 0, "requests": 0,
-                      "full": 0, "syncs": 0, "updates": 0, "patches": 0}
+        clients[h] = {
+            "dbpath": dbpath,
+            "cache": work / f"every-{h}h" / "cache",
+            "bytes": 0,
+            "requests": 0,
+            "full": 0,
+            "syncs": 0,
+            "updates": 0,
+            "patches": 0,
+        }
     # Warm the caches (dictionary, hot list) so they don't count as daily cost.
     for c in clients.values():
         cl = client.Client(out.as_uri(), c["dbpath"], None, c["cache"])
@@ -76,8 +82,15 @@ def main():
             staging.mkdir()
             for repo, path in items:
                 shutil.copy(path, staging / f"{repo}.db")
-            server.main(["import", str(out), *(str(staging / f"{r}.db") for r, _ in items),
-                         "--mtime", str(int(when.timestamp()))])
+            server.main(
+                [
+                    "import",
+                    str(out),
+                    *(str(staging / f"{r}.db") for r, _ in items),
+                    "--mtime",
+                    str(int(when.timestamp())),
+                ]
+            )
         for h, c in clients.items():
             if hours % h:
                 continue

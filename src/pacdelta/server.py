@@ -99,9 +99,7 @@ class Store:
     # --- state ---------------------------------------------------------------
 
     def repo_state(self, repo: str) -> dict:
-        rs = self.state["repos"].setdefault(
-            repo, {"last_modified": None, "manifests": [], "bases": {}, "changes": []}
-        )
+        rs = self.state["repos"].setdefault(repo, {"last_modified": None, "manifests": [], "bases": {}, "changes": []})
         rs.setdefault("versions", [])  # recent versions kept for patches, oldest first
         return rs
 
@@ -487,7 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out", type=Path, help="output directory (served as static files)")
     p.add_argument("--mirror", default=DEFAULT_MIRROR, help="mirror URL with $repo and $arch (default: %(default)s)")
     p.add_argument("--repos", default=",".join(DEFAULT_REPOS), type=lambda s: s.split(","))
-    p.add_argument("--keep", type=int, default=0, help="after updating, garbage-collect all but the last N manifests per repo")
+    p.add_argument(
+        "--keep", type=int, default=0, help="after updating, garbage-collect all but the last N manifests per repo"
+    )
     p.set_defaults(func=cmd_update)
 
     p = sub.add_parser("import", help="publish local database files (REPO.db), oldest first")

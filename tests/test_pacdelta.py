@@ -2,14 +2,17 @@ import gzip
 import io
 import os
 import shutil
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from pacdelta import client, db, server
 from pacdelta.manifest import Index, Manifest, manifest_path, object_path
-from pacdelta.tar import get_owner, iter_entries, with_owner
+from pacdelta.tar import iter_entries, with_owner
 
 DATA = Path(__file__).parent / "data"
 OLD = DATA / "core-old.db"
@@ -122,6 +125,8 @@ class EndToEnd(unittest.TestCase):
 
     def sync(self, *extra: str) -> int:
         args = ["sync", "--server", self.server_url, "--dbpath", str(self.dbpath), "--cache", str(self.cache)]
+        if "--seed" not in extra:
+            args.append("--no-seed")
         return client.main([*args, *extra])
 
     def manifest(self) -> Manifest:
@@ -232,6 +237,76 @@ class EndToEnd(unittest.TestCase):
         index = Index.from_bytes((self.out / "index.json").read_bytes())
         self.assertIsNone(index.repos["core"].manifest)
 
+    def seed(self, path: Path, mtime: int = 1_700_000_456) -> Path:
+        seed = self.tmp / "checkup-db" / "sync"
+        seed.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, seed / "core.db")
+        os.utime(seed / "core.db", (mtime, mtime))
+        return seed
+
+    def test_current_seed_is_copied_without_download(self):
+        self.publish(OLD)
+        self.publish(NEW)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        seed = self.seed(NEW)
+        c = client.Client(self.server_url, self.dbpath, None, self.cache, [seed])
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual((result.status, result.downloaded, result.requests), ("seeded", 0, 0))
+        self.assertEqual(self.local(), NEW.read_bytes())
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_456)
+        self.assertEqual((seed / "core.db").read_bytes(), NEW.read_bytes())  # seeds are never written
+
+    def test_patch_from_seed_when_local_db_is_missing(self):
+        self.publish(OLD)
+        self.publish(NEW)
+        c = client.Client(self.server_url, self.dbpath, None, self.cache, [self.seed(OLD)])
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual((result.status, result.requests), ("patch", 1))
+        self.assertEqual(self.local(), NEW.read_bytes())
+
+    def test_buckets_from_seed(self):
+        self.publish(OLD)
+        self.publish(NEW)
+        shutil.rmtree(self.out / "patches")
+        c = client.Client(self.server_url, self.dbpath, None, self.cache, [self.seed(OLD)])
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "delta")
+        self.assertLess(result.requests, len(self.manifest().objects) / 2)
+        self.assertEqual(self.local(), NEW.read_bytes())
+
+    def test_tampered_seed_is_ignored(self):
+        self.publish(NEW)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        seed = self.seed(OLD)
+        (seed / "core.db").unlink()
+        (seed / "core.db").symlink_to(NEW)  # symlinks are refused, even to the right file
+        self.assertEqual(self.sync("--seed", str(seed), "--quiet"), 0)
+        self.assertEqual(self.local(), NEW.read_bytes())
+        self.assertNotEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_456)
+
+    def test_default_cache(self):
+        env = {"XDG_CACHE_HOME": str(self.tmp / "xdg")}
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch("os.geteuid", return_value=1000):
+            self.assertEqual(client.default_cache(), self.tmp / "xdg" / "pacdelta")
+        with unittest.mock.patch("os.geteuid", return_value=0):
+            self.assertEqual(client.default_cache(), Path("/var/cache/pacdelta"))
+
+    def test_default_seeds(self):
+        env = {"CHECKUPDATES_DB": "/x/db", "SUDO_UID": "1000", "TMPDIR": "/t"}
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch("os.getuid", return_value=0):
+            self.assertEqual(
+                client.default_seeds(),
+                [
+                    Path("/x/db/sync"),
+                    Path("/t/checkup-db-1000/sync"),
+                    Path("/t/checkup-db-0/sync"),
+                    client.DEFAULT_DBPATH,
+                ],
+            )
+
     def test_retrain_hot_list_and_dictionary(self):
         self.publish(OLD)
         self.publish(NEW)
@@ -259,3 +334,84 @@ class EndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pacdelta-checkupdates"
+
+
+class CheckupdatesScript(unittest.TestCase):
+    """scripts/pacdelta-checkupdates with fake pacman-conf and checkupdates."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pacdelta-test-"))
+        self.out = self.tmp / "out"
+        staged = self.tmp / "staging" / "core.db"
+        staged.parent.mkdir()
+        shutil.copy(NEW, staged)
+        server.main(["import", str(self.out), str(staged)])
+        self.system = self.tmp / "var-lib-pacman"
+        (self.system / "sync").mkdir(parents=True)
+        (self.system / "local").mkdir()
+        shutil.copy(OLD, self.system / "sync" / "core.db")
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.calls = self.tmp / "calls"
+        src = Path(client.__file__).resolve().parents[1]
+        self.tool(
+            "pacman-conf",
+            f"""
+            if [[ $1 == DBPath ]]; then echo {self.system}/
+            elif [[ $1 == --repo-list ]]; then printf '%s\\n' $REPOS; fi""",
+        )
+        self.tool("checkupdates", f'echo "checkupdates $*" >> {self.calls}')
+        self.tool(
+            "pacdelta-client",
+            f"""
+            echo "pacdelta-client $*" >> {self.calls}
+            [[ -n $PACDELTA_FAIL ]] && exit 1
+            PYTHONPATH={src} exec {sys.executable} -m pacdelta.client "$@" --server {self.out.as_uri()} \\
+                --no-seed --cache {self.tmp}/cache""",
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def tool(self, name: str, body: str):
+        path = self.bin / name
+        path.write_text("#!/usr/bin/bash\n" + "\n".join(line.strip() for line in body.splitlines()) + "\n")
+        path.chmod(0o755)
+
+    def run_script(self, *args: str, repos: str = "core", **env: str) -> list[str]:
+        environ = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "TMPDIR": str(self.tmp),
+            "REPOS": repos,
+            **env,
+        }
+        environ.pop("CHECKUPDATES_DB", None)
+        subprocess.run([str(SCRIPT), *args], env=environ, check=True)
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def db(self) -> Path:
+        return self.tmp / f"checkup-db-{os.getuid()}" / "sync" / "core.db"
+
+    def test_official_repos_only(self):
+        calls = self.run_script("-c")
+        self.assertEqual(calls[-1], "checkupdates --nosync -c")
+        self.assertTrue(calls[0].startswith("pacdelta-client sync --quiet --dbpath"))
+        self.assertEqual(self.db().read_bytes(), NEW.read_bytes())
+        self.assertTrue((self.db().parent.parent / "local").is_symlink())
+        self.assertEqual((self.system / "sync" / "core.db").read_bytes(), OLD.read_bytes())
+
+    def test_other_repos_still_sync(self):
+        calls = self.run_script(repos="core custom")
+        self.assertEqual(calls[-1], "checkupdates ")
+        self.assertEqual(self.db().read_bytes(), NEW.read_bytes())
+
+    def test_nosync_skips_pacdelta(self):
+        self.assertEqual(self.run_script("-cn"), ["checkupdates -cn"])
+
+    def test_failure_falls_back_to_checkupdates(self):
+        calls = self.run_script("-d", PACDELTA_FAIL="1")
+        self.assertEqual(calls[-1], "checkupdates -d")

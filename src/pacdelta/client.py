@@ -40,11 +40,50 @@ from .patch import PatchError, apply_patch, normalize, read_header
 
 DEFAULT_SERVER = "https://delta.archpkg.org"
 DEFAULT_DBPATH = Path("/var/lib/pacman/sync")
-DEFAULT_CACHE = Path("/var/cache/pacdelta")
+
+
+def default_cache() -> Path:
+    """/var/cache/pacdelta for root; the user's cache directory otherwise."""
+    if os.geteuid() == 0:
+        return Path("/var/cache/pacdelta")
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".cache") / "pacdelta"
+
+
+def default_seeds() -> list[Path]:
+    """Other sync databases that we may reuse (see Client.sync_repo).
+
+    These are checkupdates(8)'s copies (with sudo, also the one of the user who
+    invoked it, which a previous `pacdelta-checkupdates` probably refreshed)
+    and the system databases. They are only read: a copy is used as is only
+    if its checksum is the one the server publishes.
+    """
+    seeds = []
+    if os.environ.get("CHECKUPDATES_DB"):
+        seeds.append(Path(os.environ["CHECKUPDATES_DB"]) / "sync")
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    for uid in (os.environ.get("SUDO_UID"), str(os.getuid())):
+        if uid and uid.isdigit():
+            seeds.append(Path(tmp) / f"checkup-db-{uid}" / "sync")
+    seeds.append(DEFAULT_DBPATH)  # when syncing checkupdates' copy, the system databases
+    return list(dict.fromkeys(seeds))
+
+
+def read_regular(path: Path) -> bytes | None:
+    """Read a regular file, refusing symlinks (seed directories can live in /tmp)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
 MIRRORLIST = Path("/etc/pacman.d/mirrorlist")
 ARCH = "x86_64"
 USER_AGENT = f"pacdelta-client/{__version__}"
-PARALLEL = 32
+PARALLEL = 32  # transfers multiplexed over one HTTP/2 connection
+PARALLEL_HTTP1 = 6  # connections to an HTTP/1.1 server (measured: 6-8 is best, 12 gets resets)
 
 
 class FetchError(RuntimeError):
@@ -70,20 +109,35 @@ def human(n: float) -> str:
 # links, and it honours the usual proxy settings.
 
 
-def _curl(args: list[str], stdin: bytes | None = None) -> bytes:
+def _run_curl(args: list[str], stdin: bytes | None = None) -> subprocess.CompletedProcess:
     cmd = ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2", "-A", USER_AGENT, *args]
-    result = subprocess.run(cmd, input=stdin, capture_output=True)
+    result = subprocess.run(cmd, check=False, input=stdin, capture_output=True)
     if result.returncode != 0:
         raise FetchError(result.stderr.decode(errors="replace").strip() or f"curl exit {result.returncode}")
-    return result.stdout
+    return result
+
+
+def _curl(args: list[str], stdin: bytes | None = None) -> bytes:
+    return _run_curl(args, stdin).stdout
 
 
 def fetch(url: str) -> bytes:
     return _curl(["--compressed", url])
 
 
-def fetch_many(items: list[tuple[str, Path]]) -> None:
-    """Download many URLs to files in parallel (multiplexed over HTTP/2 when possible)."""
+def fetch_versioned(url: str) -> tuple[bytes, str]:
+    """Like fetch(), also returning the HTTP version the server spoke ("2", "1.1", ...)."""
+    result = _run_curl(["--compressed", "--write-out", "%{stderr}%{http_version}", url])
+    return result.stdout, result.stderr.decode(errors="replace").strip()
+
+
+def fetch_many(items: list[tuple[str, Path]], http2: bool = True) -> None:
+    """Download many URLs to files in parallel.
+
+    Over HTTP/2 they are multiplexed over one connection. Over HTTP/1.1, curl
+    --parallel would wait for that and end up nearly sequential, so a few
+    connections are opened right away instead (more get reset by some proxies).
+    """
     if not items:
         return
 
@@ -91,7 +145,14 @@ def fetch_many(items: list[tuple[str, Path]]) -> None:
         return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     config = "".join(f"url = {quote(url)}\noutput = {quote(str(path))}\n" for url, path in items)
-    _curl(["--parallel", "--parallel-max", str(PARALLEL), "--config", "-"], stdin=config.encode())
+    if http2:
+        flags = ["--parallel", "--parallel-max", str(PARALLEL)]
+    else:
+        flags = ["--parallel", "--parallel-immediate", "--parallel-max", str(PARALLEL_HTTP1)]
+    _curl([*flags, "--config", "-"], stdin=config.encode())
+    missing = [url for url, path in items if not path.exists()]
+    if missing:
+        raise FetchError(f"{len(missing)} downloads failed, e.g. {missing[0]}")
 
 
 def fetch_to_file(url: str, path: Path) -> None:
@@ -141,25 +202,37 @@ def write_db(path: Path, data: bytes, mtime: int | None) -> None:
 @dataclass
 class Result:
     repo: str
-    status: str  # "current", "patch", "delta", "mirror"
+    status: str  # "current", "seeded", "patch", "delta", "mirror"
     downloaded: int = 0
     requests: int = 0
     size: int = 0
 
 
 class Client:
-    def __init__(self, server: str, dbpath: Path, mirror: str | None, cache: Path = DEFAULT_CACHE):
+    def __init__(
+        self,
+        server: str,
+        dbpath: Path,
+        mirror: str | None,
+        cache: Path | None = None,
+        seeds: list[Path] | None = None,
+    ):
         self.server = server.rstrip("/")
         self.dbpath = dbpath
         self.mirror = mirror
-        self.cache = cache
+        self.cache = cache if cache is not None else default_cache()
+        # Other sync database directories to reuse, never written to.
+        self.seeds = [p for p in (seeds or []) if p.resolve() != dbpath.resolve()]
         self._local_buckets: dict[tuple, dict[str, bytes]] = {}
+        self.http2 = True  # until fetch_index() tells
 
     def url(self, path: str) -> str:
         return f"{self.server}/{path}"
 
     def fetch_index(self) -> tuple[Index, int]:
-        data = fetch(self.url("index.json"))
+        data, version = fetch_versioned(self.url("index.json"))
+        # file:// URLs report "0": local reads, no need to limit them
+        self.http2 = version != "1.1" and version != "1.0"
         index = Index.from_bytes(data)
         if index.arch != ARCH:
             raise FormatError(f"server publishes {index.arch}, expected {ARCH}")
@@ -171,16 +244,25 @@ class Client:
         except FileNotFoundError:
             return None
 
-    def try_patch(self, repo: str, target: str) -> Result | None:
-        """Update with a single patch from our exact version, if the server has one."""
-        local = (self.dbpath / f"{repo}.db").read_bytes()
+    def versions(self, repo: str) -> list[tuple[Path, bytes]]:
+        """Local copies of a repository database: seeds first (usually newer), then ours."""
+        found: dict[str, tuple[Path, bytes]] = {}
+        for directory in [*self.seeds, self.dbpath]:
+            data = read_regular(directory / f"{repo}.db")
+            if data is not None:
+                found.setdefault(sha256(data), (directory / f"{repo}.db", data))
+        return list(found.values())
+
+    def try_patch(self, repo: str, local: bytes, target: str) -> Result | None:
+        """Update with a single patch from the exact version `local`, if the server has one."""
+        local_sha = sha256(local)
         try:
-            data = fetch(self.url(patch_path(repo, sha256(local), target)))
+            data = fetch(self.url(patch_path(repo, local_sha, target)))
         except FetchError:
-            return None  # no patch for our version (e.g. too old): use the buckets
+            return None  # no patch for this version (e.g. too old): use the buckets
         try:
             header, frame = read_header(data)
-            if header.from_sha256 != sha256(local) or header.to_sha256 != target:
+            if header.from_sha256 != local_sha or header.to_sha256 != target:
                 raise PatchError("patch is for other versions")
             db = gzip_compress(apply_patch(normalize(gzip_decompress(local)), header, frame), header.gzip_level)
             if len(db) != header.to_size or sha256(db) != target:
@@ -223,10 +305,14 @@ class Client:
         if key not in self._local_buckets:
             chunking = manifest.chunking(hot)
             found: dict[str, bytes] = {}
-            for path in sorted(self.dbpath.glob("*.db")):
+            paths = [p for d in [self.dbpath, *self.seeds] for p in sorted(d.glob("*.db"))]
+            for path in paths:
+                data = read_regular(path)
+                if data is None:
+                    continue
                 try:
-                    split = split_tar(gzip_decompress(path.read_bytes()))
-                except (UnsupportedDatabase, OSError, EOFError):
+                    split = split_tar(gzip_decompress(data))
+                except UnsupportedDatabase, OSError, EOFError:
                     continue
                 for bucket in make_buckets(split.packages, chunking):
                     found[content_id(bucket)] = bucket
@@ -260,7 +346,7 @@ class Client:
         buckets = dict(have)
         with tempfile.TemporaryDirectory(prefix="pacdelta-") as tmp:
             files = [(self.url(object_path(manifest.zstd_dict, i)), Path(tmp) / f"{i}.zst") for i in missing]
-            fetch_many(files)
+            fetch_many(files, self.http2)
             for object_id, (_, path) in zip(missing, files):
                 compressed = path.read_bytes()
                 downloaded += len(compressed)
@@ -295,20 +381,30 @@ class Client:
         state = index.repos[repo]
         if self.local_sha256(repo) == state.sha256:
             return Result(repo, "current", size=state.size)
-        if state.manifest is None or not (self.dbpath / f"{repo}.db").exists():
+        versions = self.versions(repo)
+        for path, data in versions:
+            if path.parent != self.dbpath and sha256(data) == state.sha256:
+                # A seed (e.g. checkupdates' copy) already has the current version.
+                write_db(self.dbpath / f"{repo}.db", data, int(path.stat().st_mtime))
+                return Result(repo, "seeded", size=len(data))
+        if state.manifest is None or not versions:
             # Nothing to build on (or the server could not split this snapshot):
             # one request for the full file is cheaper than every bucket.
             return self.from_mirror(repo)
-        patched = self.try_patch(repo, state.sha256)
-        if patched is not None:
-            return patched
+        requests = 0
+        for _, data in versions:
+            patched = self.try_patch(repo, data, state.sha256)
+            if patched is not None:
+                patched.requests += requests
+                return patched
+            requests += 1
         try:
             db, manifest, downloaded, requests = self.build(state.manifest)
         except (UnsupportedDatabase, FormatError, FetchError) as e:
             log(f"{repo}: delta failed ({e}), falling back to the mirror")
             return self.from_mirror(repo)
         write_db(self.dbpath / f"{repo}.db", db, manifest.last_modified)
-        return Result(repo, "delta", downloaded, requests + 1, len(db))  # + the missing patch
+        return Result(repo, "delta", downloaded, requests + len(versions), len(db))  # + missing patches
 
 
 def select_repos(index: Index, dbpath: Path, requested: list[str] | None) -> list[str]:
@@ -325,22 +421,27 @@ def select_repos(index: Index, dbpath: Path, requested: list[str] | None) -> lis
 
 def cmd_sync(args) -> int:
     start = time.monotonic()
-    client = Client(args.server, args.dbpath, args.mirror or first_mirror(), args.cache)
+    seeds = args.seed if args.seed is not None else ([] if args.no_seed else default_seeds())
+    client = Client(args.server, args.dbpath, args.mirror or first_mirror(), args.cache, seeds)
     index, index_size = client.fetch_index()
     repos = select_repos(index, args.dbpath, args.repo)
     total, requests = index_size, 1
+    say = (lambda msg: None) if args.quiet else print
     with pacman_lock(args.dbpath):
         for repo in repos:
             r = client.sync_repo(repo, index)
             total += r.downloaded
             requests += r.requests
             if r.status == "current":
-                print(f" {repo} is up to date")
+                say(f" {repo} is up to date")
+            elif r.status == "seeded":
+                say(f" {repo}: copied from checkupdates' database (no download), db {human(r.size)}")
             else:
                 via = {"patch": "patch", "delta": "buckets", "mirror": "mirror"}[r.status]
-                print(f" {repo}: {human(r.downloaded)} via {via} ({r.requests} requests), db {human(r.size)}")
+                say(f" {repo}: {human(r.downloaded)} via {via} ({r.requests} requests), db {human(r.size)}")
     client.prune_cache()
-    log(f"total {human(total)} in {requests} requests, {time.monotonic() - start:.1f}s")
+    if not args.quiet:
+        log(f"total {human(total)} in {requests} requests, {time.monotonic() - start:.1f}s")
     return 0
 
 
@@ -368,11 +469,30 @@ def main(argv: list[str] | None = None) -> int:
             default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER),
             help="pacdelta server base URL (default: $PACDELTA_SERVER or %(default)s)",
         )
-        p.add_argument("--dbpath", type=Path, default=DEFAULT_DBPATH, help="sync database directory (default: %(default)s)")
-        p.add_argument("--repo", action="append", help="repository to update (repeatable; default: all present locally)")
+        p.add_argument(
+            "--dbpath", type=Path, default=DEFAULT_DBPATH, help="sync database directory (default: %(default)s)"
+        )
+        p.add_argument(
+            "--repo", action="append", help="repository to update (repeatable; default: all present locally)"
+        )
         if name == "sync":
-            p.add_argument("--mirror", help="fallback mirror URL with $repo/$arch (default: first Server in the mirrorlist)")
-            p.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="cache for dictionaries (default: %(default)s)")
+            p.add_argument(
+                "--mirror", help="fallback mirror URL with $repo/$arch (default: first Server in the mirrorlist)"
+            )
+            p.add_argument(
+                "--cache",
+                type=Path,
+                default=default_cache(),
+                help="cache for dictionaries (default: %(default)s)",
+            )
+            p.add_argument(
+                "--seed",
+                type=Path,
+                action="append",
+                help="another sync database directory to reuse (repeatable; default: checkupdates' databases)",
+            )
+            p.add_argument("--no-seed", action="store_true", help="don't reuse other sync databases")
+            p.add_argument("-q", "--quiet", action="store_true", help="only print errors")
         p.set_defaults(func=func)
     args = parser.parse_args(argv)
     try:

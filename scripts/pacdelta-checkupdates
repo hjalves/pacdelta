@@ -1,0 +1,78 @@
+#!/usr/bin/bash
+#
+# pacdelta-checkupdates: checkupdates(8) that refreshes the official
+# repositories with pacdelta instead of downloading whole databases.
+#
+# Takes the same options and environment as checkupdates. The official
+# repositories (core, extra, multilib) in checkupdates' temporary database
+# are updated with `pacdelta-client sync`; then checkupdates runs with
+# --nosync when nothing else is configured, or with a normal sync otherwise
+# (pacman then gets "not modified" for the repositories pacdelta refreshed).
+# If pacdelta fails for any reason, plain checkupdates runs instead.
+#
+# Environment:
+#   PACDELTA_REPOS   repositories pacdelta handles (default: "core extra multilib")
+#   PACDELTA_SERVER  pacdelta server (default: the client's default)
+
+set -o pipefail
+
+nosync=0
+for arg in "$@"; do
+	case $arg in
+		--) break ;;
+		--nosync|--help|--version) nosync=1 ;;
+		--*) ;;
+		-*[nhV]*) nosync=1 ;;
+	esac
+done
+if (( nosync )); then
+	exec checkupdates "$@"
+fi
+
+CHECKUPDATES_DB="${CHECKUPDATES_DB:-${TMPDIR:-/tmp}/checkup-db-${UID}/}"
+export CHECKUPDATES_DB
+DBPath="$(pacman-conf DBPath 2>/dev/null)"
+if [[ -z $DBPath || ! -d $DBPath ]]; then
+	DBPath="/var/lib/pacman/"
+fi
+
+read -r -a handled <<< "${PACDELTA_REPOS:-core extra multilib}"
+mapfile -t configured < <(pacman-conf --repo-list 2>/dev/null)
+
+repos=() others=()
+for repo in "${configured[@]}"; do
+	if [[ " ${handled[*]} " == *" $repo "* ]]; then
+		repos+=("$repo")
+	else
+		others+=("$repo")
+	fi
+done
+if (( ${#repos[@]} == 0 )); then
+	exec checkupdates "$@"
+fi
+
+sync="$CHECKUPDATES_DB/sync"
+if ! mkdir -p "$sync"; then
+	exec checkupdates "$@"
+fi
+ln -s "${DBPath}/local" "$CHECKUPDATES_DB" &>/dev/null
+# Start from the system databases when this copy is missing one (first run).
+for repo in "${repos[@]}"; do
+	if [[ ! -e $sync/$repo.db && -f $DBPath/sync/$repo.db ]]; then
+		cp -p "$DBPath/sync/$repo.db" "$sync/$repo.db"
+	fi
+done
+
+args=(sync --quiet --dbpath "$sync")
+for repo in "${repos[@]}"; do
+	args+=(--repo "$repo")
+done
+if ! pacdelta-client "${args[@]}"; then
+	echo "pacdelta-checkupdates: pacdelta failed, falling back to a full sync" >&2
+	exec checkupdates "$@"
+fi
+
+if (( ${#others[@]} )); then
+	exec checkupdates "$@"
+fi
+exec checkupdates --nosync "$@"

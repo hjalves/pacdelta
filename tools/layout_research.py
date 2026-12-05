@@ -11,7 +11,6 @@ zstd sizes with a dictionary) plus the manifest.
 """
 
 import hashlib
-import math
 import pickle
 import re
 import sys
@@ -20,7 +19,7 @@ from compression import zstd
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from pacdelta import db  # noqa: E402
+from pacdelta import db
 
 REPO = "extra"
 TEST_DAYS = int(__import__("os").environ.get("TEST_DAYS", 14))
@@ -28,7 +27,7 @@ ID_BYTES = 9  # one 64-bit bucket id in the manifest, compressed (approx.)
 
 
 def field(desc: bytes, key: bytes) -> list[bytes]:
-    m = re.search(rb"(?:^|\n)%" + key + rb"%\n(.*?)(?:\n\n|\n?$)", desc, re.S)
+    m = re.search(rb"(?:^|\n)%" + key + rb"%\n(.*?)(?:\n\n|\n?$)", desc, re.DOTALL)
     return m.group(1).split(b"\n") if m else []
 
 
@@ -191,7 +190,7 @@ def main():
     print(f"{len(snaps)} snapshots, training on {train_end}, testing {TEST_DAYS} transitions", file=sys.stderr)
     sizes = Sizes(snaps[train_end - 1])
     full = sum(sizes(p) for p in snaps[-1].values())
-    print(f"whole db estimate: {full/1024:.0f} KiB")
+    print(f"whole db estimate: {full / 1024:.0f} KiB")
 
     strategies = {f"name-hash {k}": by_name_hash(k) for k in (1024, 4096)}
     strategies |= {f"base-hash {k}": by_base_hash(k) for k in (4096, 8192)}
@@ -204,7 +203,7 @@ def main():
             strategies[f"chunk m={m} hot>={hot} fam"] = chunked(m, hot_min=hot, families=True)
     for label, strategy in strategies.items():
         kib, reqs, nb = evaluate(snaps, strategy, sizes, train_end)
-        print(f"{label:28} {kib/1024:8.0f} KiB/day {reqs:6.0f} req/day {nb:6.0f} buckets")
+        print(f"{label:28} {kib / 1024:8.0f} KiB/day {reqs:6.0f} req/day {nb:6.0f} buckets")
 
 
 if __name__ == "__main__":
