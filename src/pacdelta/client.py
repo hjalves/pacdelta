@@ -195,12 +195,29 @@ def pacman_lock(dbpath: Path):
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
-        raise SystemExit(f"error: {lock} exists; is pacman running? (remove it if not)")
+        raise SystemExit(f"error: {lock} exists; is pacman running? (remove it if not)") from None
+    except PermissionError:
+        raise SystemExit(cannot_write(dbpath)) from None
     os.close(fd)
     try:
         yield
     finally:
         lock.unlink(missing_ok=True)
+
+
+def cannot_write(dbpath: Path) -> str:
+    return (
+        f"error: no permission to update {dbpath}\n"
+        f"Run it as root (sudo pacdelta sync), or use --dbpath with a directory you own."
+    )
+
+
+def check_writable(dbpath: Path) -> None:
+    """Fail before downloading anything if we can't replace the databases or take the lock."""
+    if not dbpath.is_dir():
+        raise SystemExit(f"error: {dbpath} is not a directory")
+    if not (os.access(dbpath, os.W_OK) and os.access(dbpath.parent, os.W_OK)):
+        raise SystemExit(cannot_write(dbpath))
 
 
 def write_db(path: Path, data: bytes, mtime: int | None) -> None:
@@ -435,6 +452,7 @@ def select_repos(index: Index, dbpath: Path, requested: list[str] | None) -> lis
 def cmd_sync(args) -> int:
     start = time.monotonic()
     seeds = args.seed if args.seed is not None else ([] if args.no_seed else default_seeds())
+    check_writable(args.dbpath)
     client = Client(args.server, args.dbpath, args.mirror or first_mirror(), args.cache, seeds)
     index, index_size = client.fetch_index()
     repos = select_repos(index, args.dbpath, args.repo)
@@ -635,6 +653,13 @@ def main(argv: list[str] | None = None) -> int:
     except (FetchError, FormatError) as e:
         log(f"error: {e}")
         return 2
+    except OSError as e:  # the file system, not a bug: no traceback
+        where = f": {e.filename}" if e.filename else ""
+        log(f"error: {e.strerror or e}{where}")
+        return 1
+    except KeyboardInterrupt:
+        log("interrupted")
+        return 130
 
 
 if __name__ == "__main__":

@@ -216,6 +216,29 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.local(), NEW.read_bytes())
         self.assertEqual(client.main(check), 1)
 
+    def test_sync_without_permission(self):
+        self.publish(NEW)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        self.dbpath.chmod(0o555)
+        try:
+            if os.access(self.dbpath, os.W_OK):
+                self.skipTest("running as root")
+            with self.assertRaises(SystemExit) as cm:
+                self.sync()
+            self.assertIn("no permission to update", str(cm.exception.code))
+            self.assertIn("--dbpath", str(cm.exception.code))
+        finally:
+            self.dbpath.chmod(0o755)
+
+    def test_os_errors_have_no_traceback(self):
+        self.publish(NEW)
+        args = ["get", "core", "--at", "2030-01-01", "--server", self.server_url, "--cache", str(self.cache)]
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = client.main([*args, "-o", str(self.tmp / "missing" / "core.db")])
+        self.assertEqual(code, 1)
+        self.assertIn("No such file or directory", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
     def test_fresh_install_uses_mirror(self):
         self.publish(NEW)
         self.assertEqual(self.sync("--repo", "core", "--mirror", self.mirror_url), 0)
