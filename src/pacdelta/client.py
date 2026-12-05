@@ -83,6 +83,7 @@ MIRRORLIST = Path("/etc/pacman.d/mirrorlist")
 ARCH = "x86_64"
 USER_AGENT = f"pacdelta-client/{__version__}"
 PARALLEL = 32  # transfers multiplexed over one HTTP/2 connection
+CONNECT_TIMEOUT = 10  # seconds; a lost SYN otherwise stalls a transfer for ~2 minutes
 PARALLEL_HTTP1 = 6  # connections to an HTTP/1.1 server (measured: 6-8 is best, 12 gets resets)
 
 
@@ -110,7 +111,10 @@ def human(n: float) -> str:
 
 
 def _run_curl(args: list[str], stdin: bytes | None = None) -> subprocess.CompletedProcess:
-    cmd = ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2", "-A", USER_AGENT, *args]
+    cmd = [
+        "curl", "--fail", "--silent", "--show-error", "--location",
+        "--connect-timeout", str(CONNECT_TIMEOUT), "--retry", "2", "-A", USER_AGENT, *args,
+    ]  # fmt: skip
     result = subprocess.run(cmd, check=False, input=stdin, capture_output=True)
     if result.returncode != 0:
         raise FetchError(result.stderr.decode(errors="replace").strip() or f"curl exit {result.returncode}")
@@ -149,7 +153,10 @@ def fetch_many(items: list[tuple[str, Path]], http2: bool = True) -> None:
         flags = ["--parallel", "--parallel-max", str(PARALLEL)]
     else:
         flags = ["--parallel", "--parallel-immediate", "--parallel-max", str(PARALLEL_HTTP1)]
-    _curl([*flags, "--config", "-"], stdin=config.encode())
+    # Objects always exist, so any error (a reset connection, a TLS failure, a
+    # connect timeout) is worth retrying instead of losing the whole delta.
+    retry = ["--connect-timeout", "5", "--retry", "3", "--retry-all-errors", "--retry-delay", "1"]
+    _curl([*flags, *retry, "--config", "-"], stdin=config.encode())
     missing = [url for url, path in items if not path.exists()]
     if missing:
         raise FetchError(f"{len(missing)} downloads failed, e.g. {missing[0]}")

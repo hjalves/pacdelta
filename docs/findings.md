@@ -113,6 +113,12 @@ HTTP/2 it multiplexes up to 32 transfers on one connection, over HTTP/1.1 it
 opens 6 connections right away (the same sync: 26 s). Enabling HTTP/2 on the
 front proxy would help more.
 
+About one in four runs also hit a TCP connect that hung for 132 s (the
+kernel's SYN retry limit; something on the path drops connection attempts
+now and then), and some got TLS errors. Since 0.2.1 the client uses a short
+connect timeout and retries any error for objects; the same sync then takes
+28–38 s every time.
+
 ## Archive (goal 2)
 
 Buckets double as the archive: a version is its manifest plus objects, most
