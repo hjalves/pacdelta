@@ -3,3 +3,8 @@ __pycache__/
 /build/
 /dist/
 /out/
+
+# makepkg/updpkgsums downloads and build outputs
+/packaging/aur/*.tar.*
+/packaging/aur/src/
+/packaging/aur/pkg/
