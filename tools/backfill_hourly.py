@@ -74,25 +74,34 @@ def main():
     args = parser.parse_args()
     repos = set(args.repos.split(","))
 
+    pending = list(versions(args.base if args.base.endswith("/") else args.base + "/", repos, args.since, args.until))
+    import_versions(args.out, pending, get)
+
+
+def import_versions(out: Path, pending: list, read, train_on: str = "first") -> None:
+    """Publish (stamp, repo, source, last_modified) in order, without patches.
+
+    read(source) returns the database. On an empty store, the dictionary is
+    trained on the first (or "last") version of every repository. Versions not
+    newer than what the store has are skipped, so an import can be resumed.
+    """
     imported = skipped = 0
     started = time.monotonic()
-    pending = list(versions(args.base if args.base.endswith("/") else args.base + "/", repos, args.since, args.until))
     log(f"{len(pending)} versions listed")
 
-    with Store(args.out) as store:
+    with Store(out) as store:
         if store.state["dict"] is None:
-            # Stage the first version of every repo so the dictionary is trained on all of them.
-            for repo in repos:
-                first = next((v for v in pending if v[1] == repo), None)
-                if first:
-                    store.repo_state(repo)
-                    write_atomic(store.local_db(repo), get(first[2]))
+            for repo in sorted({v[1] for v in pending}):
+                mine = [v for v in pending if v[1] == repo]
+                sample = mine[0] if train_on == "first" else mine[-1]
+                store.repo_state(repo)
+                write_atomic(store.local_db(repo), read(sample[2]))
             store.save()
 
-    for stamp, repo, url, last_modified in pending:
+    for stamp, repo, source, last_modified in pending:
         data = None
         while True:
-            with Store(args.out) as store:  # reloads what other writers saved meanwhile
+            with Store(out) as store:  # reloads what other writers saved meanwhile
                 done = store.state["repos"].get(repo, {}).get("last_modified")
                 if done is not None and repo in store.index.repos and last_modified <= done:
                     skipped += 1
@@ -103,7 +112,7 @@ def main():
                     store.save()
                     imported += 1
                     break
-            data = get(url)  # download without holding the lock
+            data = read(source)  # without holding the lock
         if imported and imported % 25 == 0 and data is not None:
             rate = imported / (time.monotonic() - started)
             log(f"progress: {imported + skipped}/{len(pending)} at {stamp} ({rate * 3600:.0f} versions/hour)")
