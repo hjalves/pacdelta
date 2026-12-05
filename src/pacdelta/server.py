@@ -237,6 +237,25 @@ class Store:
             versions[(when, e["sha256"])] = Version(when, e["sha256"], e.get("size"), e["manifest"], raw)
         return sorted(versions.values(), key=lambda v: v.time)
 
+    def fill_sizes(self, repo: str) -> None:
+        """Add the database size to archive log entries written before it was recorded."""
+        path = self.private / "archive" / f"{repo}.jsonl"
+        if not path.exists():
+            return
+        entries = [json.loads(line) for line in path.read_text().splitlines()]
+        missing = [e for e in entries if "size" not in e]
+        for e in missing:
+            if e["manifest"] is not None:
+                manifest_file = self.root / manifest_path(e["manifest"])
+                e["size"] = Manifest.from_compressed(e["manifest"], manifest_file.read_bytes()).size
+            elif e.get("raw"):
+                e["size"] = (
+                    (self.root / e["raw"] if e["raw"].startswith("raw/") else self.private / e["raw"]).stat().st_size
+                )
+        if missing:
+            text = "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries)
+            write_atomic(path, text.encode())
+
     def publish_history(self, repo: str, months: set[str] | None = None) -> None:
         """Write history/<repo>/<month>.json.zst (all months by default) and history/<repo>.json."""
         by_month: dict[str, list[Version]] = {}
@@ -541,6 +560,7 @@ def cmd_gc(args) -> int:
 def cmd_history(args) -> int:
     store = _open_store(args.out)
     for repo in sorted(store.state["repos"]):
+        store.fill_sizes(repo)
         store.publish_history(repo)
         log(f"{repo}: history of {len(store.archive_log(repo))} versions")
     return 0

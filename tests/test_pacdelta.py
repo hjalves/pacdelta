@@ -369,6 +369,8 @@ class EndToEnd(unittest.TestCase):
         )
         server.main(["history", str(self.out)])
         self.assertEqual((self.out / "raw" / "core" / f"{'ab' * 32}.db").read_bytes(), b"old raw")
+        entries = [__import__("json").loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([e["size"] for e in entries], [len(OLD.read_bytes()), len(b"old raw")])
 
     def test_cli_history(self):
         self.publish(OLD, mtime=1_700_000_000)
