@@ -1,8 +1,11 @@
 # pacdelta
 
 Fast, byte-exact updates of pacman sync databases (`core.db`, `extra.db`,
-`multilib.db`) over slow links, using only static file hosting. Only the
-official x86_64 Arch Linux repositories are supported.
+`multilib.db`, ...) over slow links, using only static file hosting. Only the
+official x86_64 Arch Linux repositories are supported. The public server at
+https://delta.archpkg.org publishes `core`, `extra`, `multilib`, the testing
+repositories (`core-testing`, `extra-testing`, `multilib-testing`) and
+`gnome-unstable` and `kde-unstable`.
 
 - **`pacdelta-server`** fetches the official databases, splits them into
   content-addressed buckets and publishes them as static files.
@@ -109,6 +112,10 @@ connection:
 
     pacdelta-server update OUT --keep 50
 
+`--repos core,extra,multilib,core-testing,...` publishes other repositories
+(default: `core`, `extra` and `multilib`). Several `pacdelta-server`
+commands can run at once on the same `OUT`: they wait for each other.
+
 The first run trains the dictionary. Once there are a few weeks of history,
 retrain the hot list now and then (e.g. weekly); this republishes the current
 databases with the new layout:
@@ -145,7 +152,8 @@ a starting point for patches and buckets; the result is always verified.
 
 `pacdelta-checkupdates` is a drop-in replacement for `checkupdates` (from
 pacman-contrib), with the same options and environment. It refreshes the
-official repositories in checkupdates' temporary database with pacdelta, then
+repositories the server publishes in checkupdates' temporary database with
+pacdelta (`PACDELTA_REPOS="core extra"` to choose), then
 runs `checkupdates --nosync` (or a normal sync, if other repositories are
 configured; pacman then skips the databases pacdelta refreshed, as they are
 not modified). If pacdelta fails, it runs plain `checkupdates`.

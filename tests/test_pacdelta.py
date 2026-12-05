@@ -322,6 +322,16 @@ class EndToEnd(unittest.TestCase):
         server.main(["gc", str(self.out), "--keep", "1"])
         self.assertFalse((self.out / "objects" / old_dict).exists())
 
+    def test_store_is_locked_while_open(self):
+        import fcntl
+
+        with server.Store(self.out):
+            with (self.out / ".pacdelta" / "lock").open("a") as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (self.out / ".pacdelta" / "lock").open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released
+
     def test_gc_keeps_recent_objects(self):
         self.publish(OLD)
         self.publish(NEW)
@@ -369,6 +379,9 @@ class CheckupdatesScript(unittest.TestCase):
             f"""
             echo "pacdelta-client $*" >> {self.calls}
             [[ -n $PACDELTA_FAIL ]] && exit 1
+            if [[ $1 == repos ]]; then
+                PYTHONPATH={src} exec {sys.executable} -m pacdelta.client repos --server {self.out.as_uri()}
+            fi
             PYTHONPATH={src} exec {sys.executable} -m pacdelta.client "$@" --server {self.out.as_uri()} \\
                 --no-seed --cache {self.tmp}/cache""",
         )
@@ -399,7 +412,8 @@ class CheckupdatesScript(unittest.TestCase):
     def test_official_repos_only(self):
         calls = self.run_script("-c")
         self.assertEqual(calls[-1], "checkupdates --nosync -c")
-        self.assertTrue(calls[0].startswith("pacdelta-client sync --quiet --dbpath"))
+        self.assertEqual(calls[0], "pacdelta-client repos")
+        self.assertTrue(calls[1].startswith("pacdelta-client sync --quiet --dbpath"))
         self.assertEqual(self.db().read_bytes(), NEW.read_bytes())
         self.assertTrue((self.db().parent.parent / "local").is_symlink())
         self.assertEqual((self.system / "sync" / "core.db").read_bytes(), OLD.read_bytes())
@@ -408,6 +422,14 @@ class CheckupdatesScript(unittest.TestCase):
         calls = self.run_script(repos="core custom")
         self.assertEqual(calls[-1], "checkupdates ")
         self.assertEqual(self.db().read_bytes(), NEW.read_bytes())
+
+    def test_repos_come_from_the_server(self):
+        calls = self.run_script(repos="core core-testing")  # the server doesn't publish core-testing
+        self.assertEqual(calls[-1], "checkupdates ")
+        self.assertIn("--repo core", calls[-2])
+        self.assertNotIn("core-testing", calls[-2])
+        calls = self.run_script(repos="core core-testing", PACDELTA_REPOS="core core-testing")
+        self.assertEqual(calls[-1], "checkupdates ")  # sync fails (unknown repo): plain checkupdates
 
     def test_nosync_skips_pacdelta(self):
         self.assertEqual(self.run_script("-cn"), ["checkupdates -cn"])

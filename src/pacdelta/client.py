@@ -452,6 +452,13 @@ def cmd_sync(args) -> int:
     return 0
 
 
+def cmd_repos(args) -> int:
+    index, _ = Client(args.server, DEFAULT_DBPATH, None).fetch_index()
+    for repo in sorted(index.repos):
+        print(repo)
+    return 0
+
+
 def cmd_check(args) -> int:
     client = Client(args.server, args.dbpath, None)
     index, _ = client.fetch_index()
@@ -501,6 +508,11 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--no-seed", action="store_true", help="don't reuse other sync databases")
             p.add_argument("-q", "--quiet", action="store_true", help="only print errors")
         p.set_defaults(func=func)
+    p = sub.add_parser("repos", help="list the repositories the server publishes")
+    p.add_argument(
+        "--server", default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER), help="pacdelta server base URL"
+    )
+    p.set_defaults(func=cmd_repos)
     args = parser.parse_args(argv)
     try:
         return args.func(args)

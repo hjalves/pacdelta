@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import email.utils
+import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import urllib.request
 from collections import Counter
 from compression import zstd
 from pathlib import Path
+from typing import Self
 
 from . import __version__
 from .db import (
@@ -89,12 +91,30 @@ class Store:
         self.root = root
         self.private = root / PRIVATE_DIR
         self.state_path = self.private / "state.json"
+        # One writer at a time (the update timer, a backfill, training...);
+        # held until close(), or until the process exits.
+        self.private.mkdir(parents=True, exist_ok=True)
+        self._lock = (self.private / "lock").open("a")
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log(f"waiting for another pacdelta-server to finish with {root}")
+            fcntl.flock(self._lock, fcntl.LOCK_EX)
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text())
         else:
             self.state = {"settings": dict(DEFAULT_SETTINGS), "dict": None, "hot": None, "repos": {}}
         index_path = root / "index.json"
         self.index = Index.from_bytes(index_path.read_bytes()) if index_path.exists() else Index(ARCH, 0)
+
+    def close(self) -> None:
+        self._lock.close()  # releases the lock
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # --- state ---------------------------------------------------------------
 
@@ -406,7 +426,7 @@ def fetch_db(url: str, last_modified: int | None) -> tuple[bytes, int | None] | 
 
 
 def cmd_update(args) -> int:
-    store = Store(args.out)
+    store = _open_store(args.out)
     fetched = {}
     for repo in args.repos:
         url = args.mirror.replace("$repo", repo).replace("$arch", ARCH) + f"/{repo}.db"
@@ -429,7 +449,7 @@ def cmd_update(args) -> int:
 
 
 def cmd_import(args) -> int:
-    store = Store(args.out)
+    store = _open_store(args.out)
     if store.state["dict"] is None:
         for path in args.files:  # so a first dictionary is trained on all repos
             store.repo_state(path.name.removesuffix(".db"))
@@ -444,7 +464,7 @@ def cmd_import(args) -> int:
 
 
 def cmd_config(args) -> int:
-    store = Store(args.out)
+    store = _open_store(args.out)
     settings = store.state["settings"]
     for item in args.set or []:
         key, _, value = item.partition("=")
@@ -459,7 +479,7 @@ def cmd_config(args) -> int:
 
 
 def cmd_train(args) -> int:
-    store = Store(args.out)
+    store = _open_store(args.out)
     if args.dict:
         store.train_dict()
     if args.hot:
@@ -470,10 +490,19 @@ def cmd_train(args) -> int:
 
 
 def cmd_gc(args) -> int:
-    store = Store(args.out)
+    store = _open_store(args.out)
     store.gc(args.keep)
     store.save()
     return 0
+
+
+_stores: list[Store] = []
+
+
+def _open_store(root: Path) -> Store:
+    store = Store(root)
+    _stores.append(store)  # closed by main()
+    return store
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -514,7 +543,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_gc)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    finally:
+        while _stores:
+            _stores.pop().close()
 
 
 if __name__ == "__main__":
