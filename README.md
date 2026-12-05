@@ -104,11 +104,13 @@ local files instead of fetching from a mirror.
 
 ### Client
 
-    sudo pacdelta-client sync --server https://example.org/pacdelta
+    sudo pacdelta-client sync
     sudo pacman -Su
 
-`pacdelta-client check --server ...` only fetches `index.json` and reports
-which databases are outdated (exit status 0 if any are).
+By default the client uses the public server at https://delta.archpkg.org;
+use `--server URL` or set `PACDELTA_SERVER` for another one.
+`pacdelta-client check` only fetches `index.json` and reports which databases
+are outdated (exit status 0 if any are).
 
 The client takes pacman's database lock while it replaces the databases, and
 sets their modification time to the official Last-Modified, so a later

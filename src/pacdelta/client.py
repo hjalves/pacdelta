@@ -38,6 +38,7 @@ from .manifest import (
 )
 from .patch import PatchError, apply_patch, normalize, read_header
 
+DEFAULT_SERVER = "https://delta.archpkg.org"
 DEFAULT_DBPATH = Path("/var/lib/pacman/sync")
 DEFAULT_CACHE = Path("/var/cache/pacdelta")
 MIRRORLIST = Path("/etc/pacman.d/mirrorlist")
@@ -362,7 +363,11 @@ def main(argv: list[str] | None = None) -> int:
         ("check", cmd_check, "only report which databases are outdated (exit 0 if any, 1 if none)"),
     ):
         p = sub.add_parser(name, help=help_)
-        p.add_argument("--server", required=True, help="pacdelta server base URL")
+        p.add_argument(
+            "--server",
+            default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER),
+            help="pacdelta server base URL (default: $PACDELTA_SERVER or %(default)s)",
+        )
         p.add_argument("--dbpath", type=Path, default=DEFAULT_DBPATH, help="sync database directory (default: %(default)s)")
         p.add_argument("--repo", action="append", help="repository to update (repeatable; default: all present locally)")
         if name == "sync":
