@@ -66,6 +66,20 @@ the client downloads once and caches.
 Everything except `index.json` is immutable. IDs are truncated SHA-256 hashes
 of the uncompressed content.
 
+### Results
+
+Replaying real history through the server and client (`tools/replay.py`,
+`tools/replay_hourly.py`), for `core` + `extra` + `multilib`:
+
+| client syncs | downloaded per day | requests per day | full databases |
+|---|---|---|---|
+| daily (14 days, Nov 20 – Dec 4) | ~400 KiB | ~290 | ~9 MiB |
+| every 24 h (hourly data, Dec 1–4) | 482 KiB | 401 | 8.9 MiB |
+| every 6 h | 710 KiB | 427 | 35 MiB |
+| every hour | 2135 KiB | 965 | 173 MiB |
+
+For frequent syncs most of the cost is the manifest (~70 KiB for `extra`).
+
 ## Usage
 
 Requires Python 3.14 (for `compression.zstd`), GNU gzip and curl.
@@ -112,3 +126,6 @@ https://archive.archlinux.org/repos/ (one directory per day with `core.db`,
   (learn on older days, score on the last 14).
 - `tools/replay.py` replays history through the real server and client and
   reports what a daily client actually downloads.
+- `tools/replay_hourly.py` does the same with hourly snapshots (from
+  https://pub.archpkg.org/archlinux-hourly/) for clients syncing at different
+  intervals.
