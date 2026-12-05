@@ -79,9 +79,13 @@ falls back to the buckets.
     dicts/<id>.zdict                    zstd dictionaries
     hot/<id>.zst                        hot lists
     patches/<repo>/<from>-<to>.pdp      patches between versions (by SHA-256)
+    history/<repo>.json                 months with versions of <repo>
+    history/<repo>/<YYYY-MM>.json.zst   every version published that month
+    raw/<repo>/<sha256>.db              versions that couldn't be split, whole
 
-Everything except `index.json` is immutable (patches are deleted once
-their target is no longer current). IDs are truncated SHA-256 hashes
+Everything except `index.json` and `history/` is immutable (patches are
+deleted once their target is no longer current). Nothing else is ever
+deleted, so every version stays available. IDs are truncated SHA-256 hashes
 of the uncompressed content.
 
 ### Results
@@ -110,7 +114,11 @@ Run periodically (e.g. every 10 minutes) and serve `OUT` with any static web
 server, ideally with HTTP/2, so the client's parallel requests share one
 connection:
 
-    pacdelta-server update OUT --keep 50
+    pacdelta-server update OUT
+
+It keeps every version (about 1.4 GB a year for `core`, `extra` and
+`multilib`). `--keep N` instead deletes everything not needed by the last N
+versions of each repository, and with it their history.
 
 `--repos core,extra,multilib,core-testing,...` publishes other repositories
 (default: `core`, `extra` and `multilib`). Several `pacdelta-server`
@@ -147,6 +155,22 @@ databases (also those of the user who ran `sudo`) and `/var/lib/pacman/sync`
 (`--seed DIR` to name others, `--no-seed` to turn this off). A copy is used
 as is only if its checksum is the one the server publishes, otherwise only as
 a starting point for patches and buckets; the result is always verified.
+
+### Old versions
+
+The server keeps every version it published (the public server: since
+2026-11-05 for `core`, `extra` and `multilib`, since 2026-11-07 for the
+others):
+
+    pacdelta-client history extra --since 2026-11-30 --until 2026-12-01
+    pacdelta-client get extra --at 2026-12-01            # -> extra-20261130-2234.db
+    pacdelta-client get extra --at 2026-12-01T18:00 -o extra.db
+
+`get` picks the last version published at or before the given time (UTC
+unless the time has an offset), rebuilds it from buckets (reusing those of
+the databases in `/var/lib/pacman/sync`, which it only reads), checks its
+SHA-256 and sets the file's modification time to the official one. No root
+needed.
 
 ### With checkupdates
 

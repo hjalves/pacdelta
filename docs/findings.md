@@ -10,8 +10,9 @@ December 2026.
 
 1. Fast update checks and database updates over slow, high-latency links
    (LTE), with static file hosting only.
-2. Keep every version of the databases from the last year, as a server-side
-   record (not published).
+2. Keep every version of the databases from the last year, and let clients
+   get any of them (first planned as a server-side record only; published
+   since 0.3.0).
 
 ## Reproducing the official databases
 
@@ -124,7 +125,13 @@ connect timeout and retries any error for objects; the same sync then takes
 Buckets double as the archive: a version is its manifest plus objects, most
 of them shared with the previous version. The archive log
 (`.pacdelta/archive/<repo>.jsonl`) lists every version with its time, SHA-256
-and manifest. Unreproducible versions would be kept whole.
+and manifest; it is published per month in `history/`, and
+`pacdelta-client get` rebuilds any version from it. Unreproducible versions
+would be published whole in `raw/`.
+
+Rebuilding `extra` as of 2026-12-01 with an empty local directory, through
+the HTTP/1.1 front proxy: 8.2 MiB in 7,031 requests, 25 s. Identical to the
+copy in the hourly archive.
 
 After importing the hourly archive from 2026-11-05 to 2026-12-05 (640
 versions, 565 of them `extra`): objects 79 MB, manifests 34 MB, i.e. about
@@ -133,5 +140,5 @@ compressing them against the previous manifest would save most of that if it
 matters. The server also keeps the uncompressed sources of the last 48
 versions to build patches (~420 MB, bounded) and the current patches (~7 MB).
 
-Not done yet: time-based retention for `gc`, and rebuilding old versions from
-the archive (today only the last 48 are kept whole).
+Not done yet: time-based retention for `gc` (which, as it is, would make old
+history unbuildable).

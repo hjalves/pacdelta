@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import json
 import os
 import re
 import subprocess
@@ -27,10 +29,14 @@ from .db import (
 )
 from .manifest import (
     FormatError,
+    HistoryMonth,
     Index,
     Manifest,
+    Version,
     decode_hot,
     dict_path,
+    history_month_path,
+    history_path,
     hot_path,
     manifest_path,
     object_path,
@@ -452,6 +458,91 @@ def cmd_sync(args) -> int:
     return 0
 
 
+# --- history -------------------------------------------------------------------
+
+
+def parse_time(text: str) -> int:
+    """A date or date and time (ISO 8601; UTC unless an offset is given) as a timestamp."""
+    try:
+        when = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise SystemExit(f"error: invalid date {text!r} (use e.g. 2026-12-01 or 2026-12-01T18:00)") from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.UTC)
+    return int(when.timestamp())
+
+
+def format_time(timestamp: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(timestamp))
+
+
+def history_months(client: Client, repo: str) -> list[str]:
+    try:
+        listing = json.loads(fetch(client.url(history_path(repo))))
+        return sorted(listing["months"])
+    except FetchError:
+        raise SystemExit(f"error: the server has no history for {repo}") from None
+    except (ValueError, KeyError, TypeError) as e:
+        raise FormatError(f"invalid history listing: {e}") from e
+
+
+def history_month(client: Client, repo: str, month: str) -> list[Version]:
+    return HistoryMonth.from_compressed(fetch(client.url(history_month_path(repo, month)))).versions
+
+
+def version_at(client: Client, repo: str, at: int) -> Version:
+    """The version that was current at `at`: the last one published at or before it."""
+    months = history_months(client, repo)
+    target = time.strftime("%Y-%m", time.gmtime(at))
+    for month in reversed([m for m in months if m <= target]):
+        earlier = [v for v in history_month(client, repo, month) if v.time <= at]
+        if earlier:
+            return earlier[-1]
+    first = months[0] if months else "-"
+    raise SystemExit(f"error: no version of {repo} at {format_time(at)} (history starts in {first})")
+
+
+def cmd_history(args) -> int:
+    client = Client(args.server, DEFAULT_DBPATH, None)
+    since = parse_time(args.since) if args.since else None
+    until = parse_time(args.until) if args.until else None
+    for month in history_months(client, args.repo):
+        if since is not None and month < time.strftime("%Y-%m", time.gmtime(since)):
+            continue
+        if until is not None and month > time.strftime("%Y-%m", time.gmtime(until)):
+            break
+        for v in history_month(client, args.repo, month):
+            if (since is None or v.time >= since) and (until is None or v.time <= until):
+                size = human(v.size) if v.size else "?"
+                note = "" if v.manifest else "  (whole file only)"
+                print(f"{format_time(v.time)}  {v.sha256[:16]}  {size:>9}{note}")
+    return 0
+
+
+def cmd_get(args) -> int:
+    client = Client(args.server, args.dbpath, None, args.cache)
+    client.fetch_index()  # also tells whether the server speaks HTTP/2
+    version = version_at(client, args.repo, parse_time(args.at))
+    stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(version.time))
+    out = args.output or Path(f"{args.repo}-{stamp}.db")
+    if version.manifest is not None:
+        db, _, downloaded, requests = client.build(version.manifest)
+    else:
+        db = fetch(client.url(version.raw))
+        downloaded, requests = len(db), 1
+    if sha256(db) != version.sha256:
+        raise FormatError(f"{args.repo} {format_time(version.time)}: checksum mismatch")
+    if str(out) == "-":
+        sys.stdout.buffer.write(db)
+    else:
+        write_db(out, db, version.time)
+    log(
+        f"{args.repo} as of {format_time(version.time)} ({version.sha256[:16]}): "
+        f"{human(downloaded)} in {requests} requests -> {out}"
+    )
+    return 0
+
+
 def cmd_repos(args) -> int:
     index, _ = Client(args.server, DEFAULT_DBPATH, None).fetch_index()
     for repo in sorted(index.repos):
@@ -508,6 +599,31 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--no-seed", action="store_true", help="don't reuse other sync databases")
             p.add_argument("-q", "--quiet", action="store_true", help="only print errors")
         p.set_defaults(func=func)
+    p = sub.add_parser("history", help="list the versions of a repository the server has")
+    p.add_argument("repo")
+    p.add_argument("--since", help="first date (e.g. 2026-12-01, or 2026-12-01T18:00; UTC)")
+    p.add_argument("--until", help="last date")
+    p.add_argument(
+        "--server", default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER), help="pacdelta server base URL"
+    )
+    p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser("get", help="download a repository database as it was at some time")
+    p.add_argument("repo")
+    p.add_argument("--at", required=True, help="date or date and time (e.g. 2026-12-01T18:00; UTC)")
+    p.add_argument("-o", "--output", type=Path, help="output file, - for stdout (default: <repo>-<time>.db)")
+    p.add_argument(
+        "--dbpath",
+        type=Path,
+        default=DEFAULT_DBPATH,
+        help="local databases to reuse buckets from (read only; default: %(default)s)",
+    )
+    p.add_argument("--cache", type=Path, default=default_cache(), help="cache for dictionaries")
+    p.add_argument(
+        "--server", default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER), help="pacdelta server base URL"
+    )
+    p.set_defaults(func=cmd_get)
+
     p = sub.add_parser("repos", help="list the repositories the server publishes")
     p.add_argument(
         "--server", default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER), help="pacdelta server base URL"

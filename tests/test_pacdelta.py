@@ -172,7 +172,7 @@ class EndToEnd(unittest.TestCase):
         server.main(["import", str(self.out), str(weird)])
         entry = __import__("json").loads((self.out / ".pacdelta" / "archive" / "core.jsonl").read_text())
         self.assertIsNone(entry["manifest"])
-        self.assertEqual((self.out / ".pacdelta" / entry["raw"]).read_bytes(), weird.read_bytes())
+        self.assertEqual((self.out / entry["raw"]).read_bytes(), weird.read_bytes())  # published whole
 
     def test_corrupt_patch_falls_back_to_buckets(self):
         self.publish(OLD)
@@ -322,13 +322,68 @@ class EndToEnd(unittest.TestCase):
         server.main(["gc", str(self.out), "--keep", "1"])
         self.assertFalse((self.out / "objects" / old_dict).exists())
 
+    def get(self, at: str, *extra: str) -> bytes:
+        out = self.tmp / "got.db"
+        args = ["get", "core", "--at", at, "-o", str(out), "--server", self.server_url, "--cache", str(self.cache)]
+        self.assertEqual(client.main([*args, "--dbpath", str(self.dbpath), *extra]), 0)
+        return out.read_bytes()
+
+    def test_history_and_get(self):
+        self.publish(OLD, mtime=1_700_000_000)  # 2023-11-14 22:13:20 UTC
+        self.publish(NEW, mtime=1_700_100_000)
+        server.main(["train", str(self.out), "--hot"])  # republished: same version, new manifest
+        listing = __import__("json").loads((self.out / "history" / "core.json").read_text())
+        self.assertEqual(listing["months"], ["2023-11"])
+        versions = client.HistoryMonth.from_compressed(
+            (self.out / "history" / "core" / "2023-11.json.zst").read_bytes()
+        ).versions
+        self.assertEqual([v.time for v in versions], [1_700_000_000, 1_700_100_000])
+        self.assertEqual(versions[-1].manifest, self.manifest().compressed()[0])  # the newest manifest
+
+        self.assertEqual(self.get("2023-11-14T23:00"), OLD.read_bytes())
+        self.assertEqual(os.stat(self.tmp / "got.db").st_mtime, 1_700_000_000)
+        self.assertEqual(self.get("2023-11-15T01:00+02:00"), OLD.read_bytes())  # 23:00 UTC
+        self.assertEqual(self.get("2023-12-25"), NEW.read_bytes())
+        shutil.copy(NEW, self.dbpath / "core.db")  # local buckets are reused, never written
+        self.assertEqual(self.get("2023-11-15"), OLD.read_bytes())
+        self.assertEqual((self.dbpath / "core.db").read_bytes(), NEW.read_bytes())
+        with self.assertRaises(SystemExit):
+            self.get("2023-11-14T21:00")  # before the first version
+
+    def test_get_unreproducible_version(self):
+        weird = self.tmp / "weird.db"
+        weird.write_bytes(gzip.compress(db.gzip_decompress(NEW.read_bytes()), compresslevel=9, mtime=0))
+        self.publish(weird)
+        self.assertEqual(self.get("2024-01-01"), weird.read_bytes())
+
+    def test_history_publishes_privately_kept_raw_versions(self):
+        self.publish(OLD)
+        log = self.out / ".pacdelta" / "archive" / "core.jsonl"
+        private = self.out / ".pacdelta" / "archive" / "raw" / "core" / "x.db"
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b"old raw")
+        log.write_text(
+            log.read_text()
+            + '{"time":1700000100,"published":1,"sha256":"%s","manifest":null,"raw":"archive/raw/core/x.db"}\n'
+            % ("ab" * 32)
+        )
+        server.main(["history", str(self.out)])
+        self.assertEqual((self.out / "raw" / "core" / f"{'ab' * 32}.db").read_bytes(), b"old raw")
+
+    def test_cli_history(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_100_000)
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            client.main(["history", "core", "--server", self.server_url, "--since", "2023-11-15"])
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertIn("2023-11-16 02:00:00 UTC", out.getvalue())
+
     def test_store_is_locked_while_open(self):
         import fcntl
 
-        with server.Store(self.out):
-            with (self.out / ".pacdelta" / "lock").open("a") as other:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with server.Store(self.out), (self.out / ".pacdelta" / "lock").open("a") as other:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with (self.out / ".pacdelta" / "lock").open("a") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released
 

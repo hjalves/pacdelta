@@ -9,8 +9,12 @@ Server layout (all paths relative to the base URL):
     hot/<id>.zst                        lists of frequently updated pkgbases
     patches/<repo>/<from>-<to>.pdp      patches between versions (see patch.py),
                                         named by SHA-256 prefixes of the .db files
+    history/<repo>.json                 months with versions of <repo>
+    history/<repo>/<YYYY-MM>.json.zst   every version of <repo> published that month
+    raw/<repo>/<sha256>.db              versions that could not be split, whole
 
-Everything but index.json is immutable. IDs are truncated SHA-256 hashes of
+Everything but index.json and history/ is immutable (patches are deleted once
+their target is no longer current). IDs are truncated SHA-256 hashes of
 the *uncompressed* content, so a client can tell which buckets it already has
 by splitting its local database, and a new dictionary doesn't change them.
 """
@@ -152,3 +156,57 @@ def hot_path(hot_id: str) -> str:
 
 def patch_path(repo: str, from_sha256: str, to_sha256: str) -> str:
     return f"patches/{repo}/{from_sha256[:16]}-{to_sha256[:16]}.pdp"
+
+
+# --- history -------------------------------------------------------------------
+
+HISTORY_FORMAT = 1
+
+
+@dataclass
+class Version:
+    """One version of a repository database, as listed in the history."""
+
+    time: int  # the official Last-Modified
+    sha256: str
+    size: int | None = None
+    manifest: str | None = None  # None: not reproducible, see raw
+    raw: str | None = None  # path of the whole file, for versions without a manifest
+
+
+@dataclass
+class HistoryMonth:
+    repo: str
+    month: str  # YYYY-MM (UTC)
+    versions: list[Version]
+    format: int = HISTORY_FORMAT
+
+    def compressed(self) -> bytes:
+        obj = asdict(self)
+        obj["versions"] = [{k: v for k, v in e.items() if v is not None} for e in obj["versions"]]
+        return zstd.compress((json.dumps(obj, indent=0) + "\n").encode(), level=19)
+
+    @classmethod
+    def from_compressed(cls, data: bytes) -> HistoryMonth:
+        try:
+            obj = json.loads(zstd.decompress(data))
+            if obj.get("format") != HISTORY_FORMAT:
+                raise FormatError(f"unsupported history format {obj.get('format')!r}")
+            versions = [Version(**v) for v in obj.pop("versions")]
+            return cls(versions=versions, **obj)
+        except (ValueError, TypeError, KeyError, AttributeError, zstd.ZstdError) as e:
+            if isinstance(e, FormatError):
+                raise
+            raise FormatError(f"invalid history: {e}") from e
+
+
+def history_path(repo: str) -> str:
+    return f"history/{repo}.json"
+
+
+def history_month_path(repo: str, month: str) -> str:
+    return f"history/{repo}/{month}.json.zst"
+
+
+def raw_path(repo: str, sha256: str) -> str:
+    return f"raw/{repo}/{sha256}.db"

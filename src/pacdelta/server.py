@@ -32,15 +32,20 @@ from .db import (
     split_tar,
 )
 from .manifest import (
+    HistoryMonth,
     Index,
     Manifest,
     RepoState,
+    Version,
     dict_path,
     encode_hot,
+    history_month_path,
+    history_path,
     hot_path,
     manifest_path,
     object_path,
     patch_path,
+    raw_path,
 )
 from .patch import PatchError, PatchHeader, make_patch, normalize
 
@@ -67,6 +72,10 @@ PATCH_LEVEL_OLDER = 9  # patches from older versions: ~25% larger, ~40x faster t
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def _month(timestamp: int) -> str:
+    return time.strftime("%Y-%m", time.gmtime(timestamp))
 
 
 def write_atomic(path: Path, data: bytes) -> None:
@@ -192,19 +201,52 @@ class Store:
     def record(self, repo: str, digest: str, last_modified: int | None, manifest_id: str | None, raw: bytes) -> None:
         """Append a version to the permanent archive log (.pacdelta/archive/<repo>.jsonl).
 
-        Versions without a manifest (not reproducible) are kept as raw files,
-        so every version of the database stays recoverable.
+        Versions without a manifest (not reproducible) are published whole in
+        raw/, so every version of the database stays recoverable. Then the
+        public history of the month is regenerated.
         """
-        entry = {"time": last_modified, "published": int(time.time()), "sha256": digest, "manifest": manifest_id}
+        now = int(time.time())
+        entry = {"time": last_modified, "published": now, "sha256": digest, "size": len(raw), "manifest": manifest_id}
         if manifest_id is None:
-            raw_path = self.private / "archive" / "raw" / repo / f"{digest}.db"
-            if not raw_path.exists():
-                write_atomic(raw_path, raw)
-            entry["raw"] = str(raw_path.relative_to(self.private))
+            path = self.root / raw_path(repo, digest)
+            if not path.exists():
+                write_atomic(path, raw)
+            entry["raw"] = raw_path(repo, digest)
         log_path = self.private / "archive" / f"{repo}.jsonl"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a") as f:
             f.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        self.publish_history(repo, {_month(last_modified or now)})
+
+    def archive_log(self, repo: str) -> list[Version]:
+        """Every version of a repository, oldest first, from the archive log."""
+        path = self.private / "archive" / f"{repo}.jsonl"
+        versions: dict[tuple[int, str], Version] = {}
+        for line in path.read_text().splitlines() if path.exists() else []:
+            e = json.loads(line)
+            when = e["time"] if e["time"] is not None else e["published"]
+            raw = e.get("raw")
+            if raw is not None and not raw.startswith("raw/"):
+                # kept privately by older versions (.pacdelta/archive/raw/...): publish it
+                raw = raw_path(repo, e["sha256"])
+                if not (self.root / raw).exists():
+                    write_atomic(self.root / raw, (self.private / e["raw"]).read_bytes())
+            # A version published again (e.g. after retraining) keeps its place
+            # in time, with the newest manifest.
+            versions.pop((when, e["sha256"]), None)
+            versions[(when, e["sha256"])] = Version(when, e["sha256"], e.get("size"), e["manifest"], raw)
+        return sorted(versions.values(), key=lambda v: v.time)
+
+    def publish_history(self, repo: str, months: set[str] | None = None) -> None:
+        """Write history/<repo>/<month>.json.zst (all months by default) and history/<repo>.json."""
+        by_month: dict[str, list[Version]] = {}
+        for version in self.archive_log(repo):
+            by_month.setdefault(_month(version.time), []).append(version)
+        for month in sorted(by_month if months is None else months & by_month.keys()):
+            data = HistoryMonth(repo, month, by_month[month]).compressed()
+            write_atomic(self.root / history_month_path(repo, month), data)
+        listing = {"repo": repo, "months": sorted(by_month), "format": 1}
+        write_atomic(self.root / history_path(repo), (json.dumps(listing) + "\n").encode())
 
     def publish(
         self, repo: str, raw: bytes, last_modified: int | None, *, force: bool = False, patches: bool = True
@@ -496,6 +538,14 @@ def cmd_gc(args) -> int:
     return 0
 
 
+def cmd_history(args) -> int:
+    store = _open_store(args.out)
+    for repo in sorted(store.state["repos"]):
+        store.publish_history(repo)
+        log(f"{repo}: history of {len(store.archive_log(repo))} versions")
+    return 0
+
+
 _stores: list[Store] = []
 
 
@@ -537,7 +587,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hot", action="store_true", help="recompute the hot list from the change history")
     p.set_defaults(func=cmd_train)
 
-    p = sub.add_parser("gc", help="remove files no longer referenced by recent manifests")
+    p = sub.add_parser("history", help="regenerate the published history from the archive log")
+    p.add_argument("out", type=Path)
+    p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser(
+        "gc", help="remove files no longer referenced by recent manifests (older history can't be rebuilt then)"
+    )
     p.add_argument("out", type=Path)
     p.add_argument("--keep", type=int, default=4)
     p.set_defaults(func=cmd_gc)
