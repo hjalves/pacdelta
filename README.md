@@ -132,6 +132,10 @@ https://archive.archlinux.org/repos/ (one directory per day with `core.db`,
   https://pub.archpkg.org/archlinux-hourly/) for clients syncing at different
   intervals.
 
+## Installing
+
+Arch Linux: the `pacdelta` AUR package (see `packaging/aur/`).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
