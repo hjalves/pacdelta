@@ -507,7 +507,8 @@ class CheckupdatesScript(unittest.TestCase):
             **env,
         }
         environ.pop("CHECKUPDATES_DB", None)
-        subprocess.run([str(SCRIPT), *args], env=environ, check=True)
+        result = subprocess.run([str(SCRIPT), *args], env=environ, check=True, capture_output=True, text=True)
+        self.stderr = result.stderr
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
     def db(self) -> Path:
@@ -534,6 +535,8 @@ class CheckupdatesScript(unittest.TestCase):
         self.assertNotIn("core-testing", calls[-2])
         calls = self.run_script(repos="core core-testing", PACDELTA_REPOS="core core-testing")
         self.assertEqual(calls[-1], "checkupdates ")  # sync fails (unknown repo): plain checkupdates
+        self.assertIn("server does not publish: core-testing", self.stderr)
+        self.assertIn("pacdelta failed, falling back to a full sync", self.stderr)
 
     def test_nosync_skips_pacdelta(self):
         self.assertEqual(self.run_script("-cn"), ["checkupdates -cn"])
@@ -541,3 +544,4 @@ class CheckupdatesScript(unittest.TestCase):
     def test_failure_falls_back_to_checkupdates(self):
         calls = self.run_script("-d", PACDELTA_FAIL="1")
         self.assertEqual(calls[-1], "checkupdates -d")
+        self.assertIn("cannot reach the pacdelta server", self.stderr)

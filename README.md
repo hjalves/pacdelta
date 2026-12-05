@@ -198,7 +198,7 @@ not modified). If pacdelta fails, it runs plain `checkupdates`.
 
 ## Development
 
-    PYTHONPATH=src python3 -m unittest discover -v -s tests
+    PYTHONPATH=src python3 -m unittest discover -b -v -s tests
 
 Tools for tuning, using database snapshots from
 https://archive.archlinux.org/repos/ (one directory per day with `core.db`,
