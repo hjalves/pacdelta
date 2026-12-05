@@ -170,10 +170,35 @@ class EndToEnd(unittest.TestCase):
         weird = self.tmp / "staging" / "core.db"
         weird.parent.mkdir()
         weird.write_bytes(gzip.compress(db.gzip_decompress(NEW.read_bytes()), compresslevel=9, mtime=0))
-        server.main(["import", str(self.out), str(weird)])
+        # published, but reported: exit status 3, and `raw` lists it
+        self.assertEqual(server.main(["import", str(self.out), str(weird)]), server.EXIT_UNREPRODUCIBLE)
         entry = __import__("json").loads((self.out / ".pacdelta" / "archive" / "core.jsonl").read_text())
         self.assertIsNone(entry["manifest"])
+        self.assertIn("not reproducible", entry["reason"])
         self.assertEqual((self.out / entry["raw"]).read_bytes(), weird.read_bytes())  # published whole
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertEqual(server.main(["raw", str(self.out)]), server.EXIT_UNREPRODUCIBLE)
+        self.assertIn("not reproducible", out.getvalue())
+
+    def test_empty_database_is_kept_raw_quietly(self):
+        empty = self.tmp / "staging" / "core.db"
+        empty.parent.mkdir()
+        empty.write_bytes(db.gzip_compress(bytes(10240)))
+        self.assertEqual(server.main(["import", str(self.out), str(empty)]), 0)
+        entry = __import__("json").loads((self.out / ".pacdelta" / "archive" / "core.jsonl").read_text())
+        self.assertEqual(entry["reason"], "empty")
+        self.assertEqual((self.out / entry["raw"]).read_bytes(), empty.read_bytes())
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertEqual(server.main(["raw", str(self.out)]), 0)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(server.main(["raw", str(self.out), "--all"]), 0)
+        self.assertIn("empty", out.getvalue())
+        # entries recorded before reasons were: classified from the file
+        log = self.out / ".pacdelta" / "archive" / "core.jsonl"
+        log.write_text(log.read_text().replace(',"reason":"empty"', ""))
+        self.assertEqual(server.main(["raw", str(self.out)]), 0)
 
     def test_corrupt_patch_falls_back_to_buckets(self):
         self.publish(OLD)

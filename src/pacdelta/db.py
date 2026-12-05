@@ -42,6 +42,10 @@ class UnsupportedDatabase(ValueError):
     pass
 
 
+class EmptyDatabase(UnsupportedDatabase):
+    """A database without packages (testing repos are sometimes empty)."""
+
+
 def content_id(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:ID_LENGTH]
 
@@ -120,7 +124,7 @@ def split_tar(tar: bytes) -> SplitDatabase:
     except TarError as e:
         raise UnsupportedDatabase(str(e)) from e
     if not entries:
-        raise UnsupportedDatabase("empty database")
+        raise EmptyDatabase("empty database")
 
     owner = get_owner(entries[0].header)
     packages = []

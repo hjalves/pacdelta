@@ -21,6 +21,7 @@ from . import __version__
 from .db import (
     GZIP_LEVEL,
     Chunking,
+    EmptyDatabase,
     Package,
     UnsupportedDatabase,
     assemble_tar,
@@ -57,6 +58,8 @@ OBJECT_LEVEL = 19
 DICT_SIZE = 112 * 1024
 HISTORY_DAYS = 120  # days of changed-base history kept for training
 MANIFEST_HISTORY = 100  # manifest IDs remembered per repo (for gc)
+EMPTY = "empty"  # reason a version is in raw/: the database has no packages
+EXIT_UNREPRODUCIBLE = 3  # a non-empty version could not be rebuilt from buckets
 
 # Defaults chosen on 40 days of extra.db history (see tools/layout_research.py).
 DEFAULT_SETTINGS = {
@@ -99,6 +102,8 @@ class Store:
     def __init__(self, root: Path):
         self.root = root
         self.private = root / PRIVATE_DIR
+        # (repo, sha256, reason) of non-empty versions published whole this run
+        self.unreproducible: list[tuple[str, str, str]] = []
         self.state_path = self.private / "state.json"
         # One writer at a time (the update timer, a backfill, training...);
         # held until close(), or until the process exits.
@@ -198,12 +203,20 @@ class Store:
 
     # --- publishing ----------------------------------------------------------
 
-    def record(self, repo: str, digest: str, last_modified: int | None, manifest_id: str | None, raw: bytes) -> None:
+    def record(
+        self,
+        repo: str,
+        digest: str,
+        last_modified: int | None,
+        manifest_id: str | None,
+        raw: bytes,
+        reason: str | None = None,
+    ) -> None:
         """Append a version to the permanent archive log (.pacdelta/archive/<repo>.jsonl).
 
-        Versions without a manifest (not reproducible) are published whole in
-        raw/, so every version of the database stays recoverable. Then the
-        public history of the month is regenerated.
+        Versions without a manifest (not reproducible, `reason` says why) are
+        published whole in raw/, so every version of the database stays
+        recoverable. Then the public history of the month is regenerated.
         """
         now = int(time.time())
         entry = {"time": last_modified, "published": now, "sha256": digest, "size": len(raw), "manifest": manifest_id}
@@ -212,6 +225,7 @@ class Store:
             if not path.exists():
                 write_atomic(path, raw)
             entry["raw"] = raw_path(repo, digest)
+            entry["reason"] = reason
         log_path = self.private / "archive" / f"{repo}.jsonl"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a") as f:
@@ -275,6 +289,40 @@ class Store:
         listing = {"repo": repo, "months": sorted(by_month), "format": 1}
         write_atomic(self.root / history_path(repo), (json.dumps(listing) + "\n").encode())
 
+    def _unreproducible(
+        self, repo: str, state: RepoState, last_modified: int | None, raw: bytes, reason: str
+    ) -> RepoState:
+        """Publish a version pacdelta can't rebuild: whole in raw/, and loudly."""
+        log(f"{repo}: ERROR: {state.sha256[:12]} {reason}; kept whole in raw/, clients will use the mirror")
+        self.index.repos[repo] = state
+        self.record(repo, state.sha256, last_modified, None, raw, reason=reason)
+        self.unreproducible.append((repo, state.sha256, reason))
+        return state
+
+    def raw_versions(self, repo: str) -> list[tuple[Version, str]]:
+        """Versions in raw/ with the reason they are there ("empty" or an error)."""
+        reasons = {}
+        path = self.private / "archive" / f"{repo}.jsonl"
+        for line in path.read_text().splitlines() if path.exists() else []:
+            e = json.loads(line)
+            if e.get("reason"):
+                reasons[e["sha256"]] = e["reason"]
+        found = []
+        for version in self.archive_log(repo):
+            if version.raw is None:
+                continue
+            reason = reasons.get(version.sha256)
+            if reason is None:  # recorded before reasons were
+                try:
+                    split_tar(gzip_decompress((self.root / version.raw).read_bytes()))
+                    reason = "unknown"
+                except EmptyDatabase:
+                    reason = EMPTY
+                except (UnsupportedDatabase, OSError, EOFError) as e:
+                    reason = f"unsupported database: {e}"
+            found.append((version, reason))
+        return found
+
     def publish(
         self, repo: str, raw: bytes, last_modified: int | None, *, force: bool = False, patches: bool = True
     ) -> RepoState:
@@ -290,11 +338,13 @@ class Store:
         try:
             tar = gzip_decompress(raw)
             split = split_tar(tar)
-        except (UnsupportedDatabase, OSError, EOFError) as e:
-            log(f"{repo}: WARNING: publishing without delta, clients will use the mirror: {e}")
+        except EmptyDatabase:
+            log(f"{repo}: empty database, published whole ({digest[:12]})")
             self.index.repos[repo] = state
-            self.record(repo, digest, last_modified, None, raw)
+            self.record(repo, digest, last_modified, None, raw, reason=EMPTY)
             return state
+        except (UnsupportedDatabase, OSError, EOFError) as e:
+            return self._unreproducible(repo, state, last_modified, raw, f"unsupported database: {e}")
 
         # Record which bases changed (training data for the hot list).
         bases = base_digests(split.packages)
@@ -314,10 +364,9 @@ class Store:
         # Refuse to publish anything a client could not turn back into
         # exactly the official file.
         if gzip_compress(assemble_tar(buckets, split.owner, split.tar_size), GZIP_LEVEL) != raw:
-            log(f"{repo}: WARNING: not reproducible with gzip -{GZIP_LEVEL} -n, clients will use the mirror")
-            self.index.repos[repo] = state
-            self.record(repo, digest, last_modified, None, raw)
-            return state
+            return self._unreproducible(
+                repo, state, last_modified, raw, f"not reproducible with gzip -{GZIP_LEVEL} -n"
+            )
 
         dict_id = self.state["dict"]
         zdict = self.zstd_dict()
@@ -540,7 +589,19 @@ def cmd_update(args) -> int:
     if args.keep:
         store.gc(keep=args.keep)
         store.save()
-    return 0
+    return _report_unreproducible(store)
+
+
+def _report_unreproducible(store: Store) -> int:
+    """Exit status 3 when a non-empty version could not be rebuilt from buckets.
+
+    Such versions are still published (whole, in raw/), but it means the
+    official database format or compression changed, which needs a look.
+    """
+    if not store.unreproducible:
+        return 0
+    log(f"ERROR: {len(store.unreproducible)} version(s) could not be reproduced (see `pacdelta-server raw`)")
+    return EXIT_UNREPRODUCIBLE
 
 
 def cmd_import(args) -> int:
@@ -555,7 +616,7 @@ def cmd_import(args) -> int:
         store.publish(repo, path.read_bytes(), mtime, patches=not args.no_patches)
         store.repo_state(repo)["last_modified"] = mtime
     store.save()
-    return 0
+    return _report_unreproducible(store)
 
 
 def cmd_config(args) -> int:
@@ -602,6 +663,22 @@ def cmd_history(args) -> int:
     return 0
 
 
+def cmd_raw(args) -> int:
+    """List versions kept whole in raw/; exit 3 if any is there for a reason other than being empty."""
+    store = _open_store(args.out)
+    bad = 0
+    for repo in sorted(store.state["repos"]):
+        for version, reason in store.raw_versions(repo):
+            if reason == EMPTY and not args.all:
+                continue
+            bad += reason != EMPTY
+            when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(version.time))
+            print(f"{repo:18} {when}  {version.sha256[:16]}  {reason}")
+    if bad:
+        log(f"{bad} version(s) not reproducible")
+    return EXIT_UNREPRODUCIBLE if bad else 0
+
+
 _stores: list[Store] = []
 
 
@@ -646,6 +723,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("history", help="regenerate the published history from the archive log")
     p.add_argument("out", type=Path)
     p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser("raw", help="list versions kept whole because they could not be split (exit 3 if not empty)")
+    p.add_argument("out", type=Path)
+    p.add_argument("--all", action="store_true", help="also list empty databases")
+    p.set_defaults(func=cmd_raw)
 
     p = sub.add_parser("gc", help="delete old versions and the files only they use")
     p.add_argument("out", type=Path)

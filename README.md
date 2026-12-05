@@ -33,7 +33,10 @@ owner fields are cleared in buckets and restored by the client.
 The archive is rebuilt in memory and recompressed with GNU `gzip -6 -n`, which
 reproduces the official files exactly (Python's zlib does not). The server
 checks this for every snapshot before publishing it. A snapshot that can't be
-reproduced is published without a manifest, and clients use the mirror.
+reproduced is published whole in `raw/`, without a manifest, and clients use
+the mirror. That is expected for empty databases (testing repositories are
+sometimes empty); for anything else the server reports an error (see
+[Server](#server)).
 
 ### Bucket layout
 
@@ -136,6 +139,12 @@ retrain the hot list now and then (e.g. weekly); this republishes the current
 databases with the new layout:
 
     pacdelta-server train OUT --hot
+
+A non-empty database that can't be rebuilt exactly (say, Arch changed how it
+compresses them) is still published, whole, but `update` and `import` log an
+`ERROR` and exit with status 3, so a failed systemd unit or cron mail tells
+you. `pacdelta-server raw OUT` lists those versions and exits with status 3
+while there are any (`--all` also lists empty databases).
 
 `pacdelta-server config OUT` shows the layout settings; change them with
 `--set key=value`. `pacdelta-server import OUT core.db extra.db ...` publishes
