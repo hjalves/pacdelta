@@ -1,4 +1,4 @@
-"""pacdelta-client: update pacman sync databases by downloading only changed buckets."""
+"""pacdelta: update pacman sync databases by downloading only changed buckets."""
 
 from __future__ import annotations
 
@@ -561,7 +561,7 @@ def cmd_check(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="pacdelta-client", description=__doc__)
+    parser = argparse.ArgumentParser(prog="pacdelta", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name, func, help_ in (

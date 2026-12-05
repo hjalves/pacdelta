@@ -14,6 +14,8 @@ dependencies = []
 
 [project.scripts]
 pacdelta-server = "pacdelta.server:main"
+pacdelta = "pacdelta.client:main"
+# the old name of the client, until 0.6
 pacdelta-client = "pacdelta.client:main"
 
 [tool.setuptools.dynamic]

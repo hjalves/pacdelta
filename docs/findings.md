@@ -127,7 +127,7 @@ Buckets double as the archive: a version is its manifest plus objects, most
 of them shared with the previous version. The archive log
 (`.pacdelta/archive/<repo>.jsonl`) lists every version with its time, SHA-256
 and manifest; it is published per month in `history/`, and
-`pacdelta-client get` rebuilds any version from it. Unreproducible versions
+`pacdelta get` rebuilds any version from it. Unreproducible versions
 would be published whole in `raw/`.
 
 Rebuilding `extra` as of 2026-12-01 with an empty local directory, through

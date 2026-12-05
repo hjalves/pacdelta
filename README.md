@@ -11,7 +11,7 @@ repositories (`core-testing`, `extra-testing`, `multilib-testing`) and
   content-addressed buckets and publishes them as static files.
   For recent versions it also publishes small binary patches to the current
   one.
-- **`pacdelta-client`** applies a patch from its version when there is one;
+- **`pacdelta`** (the client) applies a patch from its version when there is one;
   otherwise it downloads only the buckets it doesn't already have (it works
   out which ones it has by splitting its current local databases). It
   rebuilds the database and checks that it is byte-for-byte identical to the
@@ -143,12 +143,15 @@ local files instead of fetching from a mirror.
 
 ### Client
 
-    sudo pacdelta-client sync
+(Before 0.5.0 the client was called `pacdelta-client`; that name still works
+for now.)
+
+    sudo pacdelta sync
     sudo pacman -Su
 
 By default the client uses the public server at https://delta.archpkg.org;
 use `--server URL` or set `PACDELTA_SERVER` for another one.
-`pacdelta-client check` only fetches `index.json` and reports which databases
+`pacdelta check` only fetches `index.json` and reports which databases
 are outdated (exit status 0 if any are).
 
 The client takes pacman's database lock while it replaces the databases, and
@@ -169,9 +172,9 @@ The server keeps the versions it published (the public server: the last 365
 days; since 2026-11-05 for `core`, `extra` and `multilib`, since 2026-11-07
 for the others, until those are a year old):
 
-    pacdelta-client history extra --since 2026-11-30 --until 2026-12-01
-    pacdelta-client get extra --at 2026-12-01            # -> extra-20261130-2234.db
-    pacdelta-client get extra --at 2026-12-01T18:00 -o extra.db
+    pacdelta history extra --since 2026-11-30 --until 2026-12-01
+    pacdelta get extra --at 2026-12-01            # -> extra-20261130-2234.db
+    pacdelta get extra --at 2026-12-01T18:00 -o extra.db
 
 `get` picks the last version published at or before the given time (UTC
 unless the time has an offset), rebuilds it from buckets (reusing those of
@@ -190,7 +193,7 @@ configured; pacman then skips the databases pacdelta refreshed, as they are
 not modified). If pacdelta fails, it runs plain `checkupdates`.
 
     pacdelta-checkupdates        # no root needed
-    sudo pacdelta-client sync    # copies the databases just checked, no download
+    sudo pacdelta sync    # copies the databases just checked, no download
     sudo pacman -Su
 
 ## Development

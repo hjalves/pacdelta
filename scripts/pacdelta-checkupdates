@@ -6,7 +6,7 @@
 # Takes the same options and environment as checkupdates. The official
 # repositories the pacdelta server publishes (core, extra, multilib, and the
 # testing and unstable ones) in checkupdates' temporary database
-# are updated with `pacdelta-client sync`; then checkupdates runs with
+# are updated with `pacdelta sync`; then checkupdates runs with
 # --nosync when nothing else is configured, or with a normal sync otherwise
 # (pacman then gets "not modified" for the repositories pacdelta refreshed).
 # If pacdelta fails for any reason, plain checkupdates runs instead.
@@ -39,7 +39,7 @@ fi
 
 if [[ -n $PACDELTA_REPOS ]]; then
 	read -r -a handled <<< "$PACDELTA_REPOS"
-elif published=$(pacdelta-client repos); then
+elif published=$(pacdelta repos); then
 	mapfile -t handled <<< "$published"
 else
 	echo "pacdelta-checkupdates: cannot reach the pacdelta server, falling back to a full sync" >&2
@@ -75,7 +75,7 @@ args=(sync --quiet --dbpath "$sync")
 for repo in "${repos[@]}"; do
 	args+=(--repo "$repo")
 done
-if ! pacdelta-client "${args[@]}"; then
+if ! pacdelta "${args[@]}"; then
 	echo "pacdelta-checkupdates: pacdelta failed, falling back to a full sync" >&2
 	exec checkupdates "$@"
 fi

@@ -479,9 +479,9 @@ class CheckupdatesScript(unittest.TestCase):
         )
         self.tool("checkupdates", f'echo "checkupdates $*" >> {self.calls}')
         self.tool(
-            "pacdelta-client",
+            "pacdelta",
             f"""
-            echo "pacdelta-client $*" >> {self.calls}
+            echo "pacdelta $*" >> {self.calls}
             [[ -n $PACDELTA_FAIL ]] && exit 1
             if [[ $1 == repos ]]; then
                 PYTHONPATH={src} exec {sys.executable} -m pacdelta.client repos --server {self.out.as_uri()}
@@ -516,8 +516,8 @@ class CheckupdatesScript(unittest.TestCase):
     def test_official_repos_only(self):
         calls = self.run_script("-c")
         self.assertEqual(calls[-1], "checkupdates --nosync -c")
-        self.assertEqual(calls[0], "pacdelta-client repos")
-        self.assertTrue(calls[1].startswith("pacdelta-client sync --quiet --dbpath"))
+        self.assertEqual(calls[0], "pacdelta repos")
+        self.assertTrue(calls[1].startswith("pacdelta sync --quiet --dbpath"))
         self.assertEqual(self.db().read_bytes(), NEW.read_bytes())
         self.assertTrue((self.db().parent.parent / "local").is_symlink())
         self.assertEqual((self.system / "sync" / "core.db").read_bytes(), OLD.read_bytes())
