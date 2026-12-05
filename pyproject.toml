@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pacdelta"
+dynamic = ["version"]
+description = "Fast, byte-exact pacman sync database updates over slow links"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+pacdelta-server = "pacdelta.server:main"
+pacdelta-client = "pacdelta.client:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "pacdelta.__version__" }
+
+[tool.ruff]
+line-length = 120
