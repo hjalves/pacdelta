@@ -171,7 +171,26 @@ class Store:
 
     # --- publishing ----------------------------------------------------------
 
-    def publish(self, repo: str, raw: bytes, last_modified: int | None, *, force: bool = False) -> RepoState:
+    def record(self, repo: str, digest: str, last_modified: int | None, manifest_id: str | None, raw: bytes) -> None:
+        """Append a version to the permanent archive log (.pacdelta/archive/<repo>.jsonl).
+
+        Versions without a manifest (not reproducible) are kept as raw files,
+        so every version of the database stays recoverable.
+        """
+        entry = {"time": last_modified, "published": int(time.time()), "sha256": digest, "manifest": manifest_id}
+        if manifest_id is None:
+            raw_path = self.private / "archive" / "raw" / repo / f"{digest}.db"
+            if not raw_path.exists():
+                write_atomic(raw_path, raw)
+            entry["raw"] = str(raw_path.relative_to(self.private))
+        log_path = self.private / "archive" / f"{repo}.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a") as f:
+            f.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    def publish(
+        self, repo: str, raw: bytes, last_modified: int | None, *, force: bool = False, patches: bool = True
+    ) -> RepoState:
         """Split one database snapshot and publish its manifest and new objects."""
         digest = sha256(raw)
         current = self.index.repos.get(repo)
@@ -187,6 +206,7 @@ class Store:
         except (UnsupportedDatabase, OSError, EOFError) as e:
             log(f"{repo}: WARNING: publishing without delta, clients will use the mirror: {e}")
             self.index.repos[repo] = state
+            self.record(repo, digest, last_modified, None, raw)
             return state
 
         # Record which bases changed (training data for the hot list).
@@ -209,6 +229,7 @@ class Store:
         if gzip_compress(assemble_tar(buckets, split.owner, split.tar_size), GZIP_LEVEL) != raw:
             log(f"{repo}: WARNING: not reproducible with gzip -{GZIP_LEVEL} -n, clients will use the mirror")
             self.index.repos[repo] = state
+            self.record(repo, digest, last_modified, None, raw)
             return state
 
         dict_id = self.state["dict"]
@@ -249,7 +270,8 @@ class Store:
             f"{repo}: published {digest[:12]} ({len(split.packages)} packages, {len(ids)} buckets), "
             f"{new_objects} new objects ({new_bytes / 1024:.1f} KiB), manifest {len(data) / 1024:.1f} KiB"
         )
-        self.publish_patches(repo, raw, tar, manifest, manifest_id, len(data))
+        self.record(repo, digest, last_modified, manifest_id, raw)
+        self.publish_patches(repo, raw, tar, manifest, manifest_id, len(data), make=patches)
         return state
 
     def bucket_cost(self, manifest: Manifest, manifest_size: int, old_manifest_id: str | None) -> int:
@@ -262,17 +284,28 @@ class Store:
         )
 
     def publish_patches(
-        self, repo: str, raw: bytes, tar: bytes, manifest: Manifest, manifest_id: str, manifest_size: int
+        self,
+        repo: str,
+        raw: bytes,
+        tar: bytes,
+        manifest: Manifest,
+        manifest_id: str,
+        manifest_size: int,
+        *,
+        make: bool = True,
     ) -> None:
-        """Publish patches to this version from recent versions, and remember this one."""
+        """Publish patches to this version from recent versions, and remember this one.
+
+        With make=False (bulk imports of history) the version is only remembered.
+        """
         rs = self.repo_state(repo)
         keep = self.state["settings"]["patch_versions"]
         if keep <= 0:
             return
         previous = [v for v in rs["versions"] if v["sha256"] != manifest.sha256]
         written = skipped = total = 0
-        new_norm = normalize(tar)
-        for age, version in enumerate(reversed(previous[-keep:]), start=1):
+        new_norm = normalize(tar) if make else b""
+        for age, version in enumerate(reversed(previous[-keep:] if make else []), start=1):
             old_path = self.history_db(repo, version["sha256"])
             if not old_path.exists():
                 continue
@@ -406,7 +439,7 @@ def cmd_import(args) -> int:
     for path in args.files:
         repo = path.name.removesuffix(".db")
         mtime = args.mtime if args.mtime is not None else int(path.stat().st_mtime)
-        store.publish(repo, path.read_bytes(), mtime)
+        store.publish(repo, path.read_bytes(), mtime, patches=not args.no_patches)
         store.repo_state(repo)["last_modified"] = mtime
     store.save()
     return 0
@@ -461,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out", type=Path)
     p.add_argument("files", type=Path, nargs="+")
     p.add_argument("--mtime", type=int, help="Last-Modified of the official files (default: each file's mtime)")
+    p.add_argument("--no-patches", action="store_true", help="don't build patches (bulk imports of history)")
     p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("config", help="show or change layout settings (applied on the next publish or train)")

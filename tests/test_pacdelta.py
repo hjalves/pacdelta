@@ -144,6 +144,31 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.local(), NEW.read_bytes())
         self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_123)
 
+    def test_archive_log_and_bulk_import(self):
+        staged = self.tmp / "staging" / "core.db"
+        staged.parent.mkdir()
+        for path, mtime in ((OLD, 1_700_000_000), (NEW, 1_700_003_600)):
+            shutil.copy(path, staged)
+            server.main(["import", str(self.out), str(staged), "--mtime", str(mtime), "--no-patches"])
+        self.assertFalse(any((self.out / "patches").rglob("*.pdp")) if (self.out / "patches").exists() else False)
+        lines = (self.out / ".pacdelta" / "archive" / "core.jsonl").read_text().splitlines()
+        entries = [__import__("json").loads(line) for line in lines]
+        self.assertEqual([e["time"] for e in entries], [1_700_000_000, 1_700_003_600])
+        self.assertEqual(entries[1]["sha256"], db.sha256(NEW.read_bytes()))
+        self.assertTrue(all(e["manifest"] for e in entries))
+        # versions are still remembered, so the next normal publish can build patches
+        self.publish(OLD, mtime=1_700_007_200)
+        self.assertTrue(any((self.out / "patches").rglob("*.pdp")))
+
+    def test_unreproducible_version_is_kept_raw(self):
+        weird = self.tmp / "staging" / "core.db"
+        weird.parent.mkdir()
+        weird.write_bytes(gzip.compress(db.gzip_decompress(NEW.read_bytes()), compresslevel=9, mtime=0))
+        server.main(["import", str(self.out), str(weird)])
+        entry = __import__("json").loads((self.out / ".pacdelta" / "archive" / "core.jsonl").read_text())
+        self.assertIsNone(entry["manifest"])
+        self.assertEqual((self.out / ".pacdelta" / entry["raw"]).read_bytes(), weird.read_bytes())
+
     def test_corrupt_patch_falls_back_to_buckets(self):
         self.publish(OLD)
         self.publish(NEW)
