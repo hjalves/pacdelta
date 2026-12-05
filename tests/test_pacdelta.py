@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -397,6 +398,52 @@ class EndToEnd(unittest.TestCase):
         shutil.copy(OLD, self.dbpath / "core.db")
         self.assertEqual(self.sync(), 0)
         self.assertEqual(self.local(), NEW.read_bytes())
+
+    def test_gc_by_age(self):
+        day = 86400
+        now = int(time.time())
+        other = b"001750 \0" * 2 + b"someone".ljust(32, b"\0") + b"users".ljust(32, b"\0")
+        old_again = self.tmp / "old-again.db"
+        old_again.write_bytes(reown(OLD.read_bytes(), other))  # same packages, another sha256
+        self.publish(NEW, mtime=now - 500 * day)  # deleted
+        self.publish(OLD, mtime=now - 400 * day)  # current when the last 365 days began: kept
+        self.publish(old_again, mtime=now - 100 * day)
+        new_only = {object_path(m.zstd_dict, i) for m in [self.manifest_of(now - 500 * day)] for i in m.objects}
+        new_only -= {object_path(m.zstd_dict, i) for m in [self.manifest()] for i in m.objects}
+        self.assertTrue(new_only)
+
+        server.main(["gc", str(self.out), "--days", "365"])
+
+        self.assertTrue(all(not (self.out / p).exists() for p in new_only))
+        self.assertEqual(len(list((self.out / "manifests").iterdir())), 2)
+
+        def when(days_ago: int) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - days_ago * day))
+
+        with self.assertRaises(SystemExit):
+            self.get(when(450))
+        self.assertEqual(self.get(when(380)), OLD.read_bytes())  # before the window, still current in it
+        self.assertEqual(self.get(when(50)), old_again.read_bytes())
+        listing = __import__("json").loads((self.out / "history" / "core.json").read_text())
+        self.assertEqual(len(listing["months"]), 2)
+        self.assertEqual(
+            sorted(p.name.removesuffix(".json.zst") for p in (self.out / "history" / "core").iterdir()),
+            listing["months"],
+        )
+        log = (self.out / ".pacdelta" / "archive" / "core.jsonl").read_text().splitlines()
+        self.assertEqual(len(log), 3)  # the private log still lists every version
+        # publishing goes on as normal, and gc is idempotent
+        self.publish(NEW, mtime=now)
+        server.main(["gc", str(self.out), "--days", "365"])
+        self.assertEqual(self.get(when(0)), NEW.read_bytes())
+
+    def manifest_of(self, mtime: int) -> Manifest:
+        entries = [
+            __import__("json").loads(line)
+            for line in (self.out / ".pacdelta" / "archive" / "core.jsonl").read_text().splitlines()
+        ]
+        manifest_id = next(e["manifest"] for e in entries if e["time"] == mtime)
+        return Manifest.from_compressed(manifest_id, (self.out / manifest_path(manifest_id)).read_bytes())
 
 
 if __name__ == "__main__":

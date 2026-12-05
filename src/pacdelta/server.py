@@ -218,8 +218,12 @@ class Store:
             f.write(json.dumps(entry, separators=(",", ":")) + "\n")
         self.publish_history(repo, {_month(last_modified or now)})
 
-    def archive_log(self, repo: str) -> list[Version]:
-        """Every version of a repository, oldest first, from the archive log."""
+    def archive_log(self, repo: str, pruned: bool = False) -> list[Version]:
+        """Every version of a repository, oldest first, from the archive log.
+
+        Unless `pruned`, without the versions gc() deleted.
+        """
+        since = None if pruned else self.state["repos"].get(repo, {}).get("history_since")
         path = self.private / "archive" / f"{repo}.jsonl"
         versions: dict[tuple[int, str], Version] = {}
         for line in path.read_text().splitlines() if path.exists() else []:
@@ -235,7 +239,7 @@ class Store:
             # in time, with the newest manifest.
             versions.pop((when, e["sha256"]), None)
             versions[(when, e["sha256"])] = Version(when, e["sha256"], e.get("size"), e["manifest"], raw)
-        return sorted(versions.values(), key=lambda v: v.time)
+        return sorted((v for v in versions.values() if since is None or v.time >= since), key=lambda v: v.time)
 
     def fill_sizes(self, repo: str) -> None:
         """Add the database size to archive log entries written before it was recorded."""
@@ -264,6 +268,10 @@ class Store:
         for month in sorted(by_month if months is None else months & by_month.keys()):
             data = HistoryMonth(repo, month, by_month[month]).compressed()
             write_atomic(self.root / history_month_path(repo, month), data)
+        if months is None:  # remove months gc() emptied
+            for path in self.root.glob(f"history/{repo}/*.json.zst"):
+                if path.name.removesuffix(".json.zst") not in by_month:
+                    path.unlink()
         listing = {"repo": repo, "months": sorted(by_month), "format": 1}
         write_atomic(self.root / history_path(repo), (json.dumps(listing) + "\n").encode())
 
@@ -431,43 +439,69 @@ class Store:
             if path.exists():
                 self.publish(repo, path.read_bytes(), rs["last_modified"], force=True)
 
-    def gc(self, keep: int) -> None:
-        """Keep the last `keep` manifests per repo and what they reference."""
+    def gc(self, keep: int | None = None, days: float | None = None) -> None:
+        """Delete versions older than `days` (or all but the last `keep` per repo).
+
+        What stays: every version published in the last `days` days, plus the
+        one that was current when that period began (so any time in it can be
+        rebuilt), and the current version. Then everything those versions
+        reference. The published history is pruned to match; the private
+        archive log keeps a line for every version ever published.
+        """
+        cutoff = time.time() - days * 86400 if days is not None else None
         live: set[Path] = set()
-        for rs in self.state["repos"].values():
-            for manifest_id in rs["manifests"][-keep:]:
-                path = self.root / manifest_path(manifest_id)
-                if not path.exists():
-                    continue
-                live.add(path)
-                m = Manifest.from_compressed(manifest_id, path.read_bytes())
-                live.add(self.root / dict_path(m.zstd_dict))
-                if m.hot:
-                    live.add(self.root / hot_path(m.hot))
-                live.update(self.root / object_path(m.zstd_dict, i) for i in m.objects)
-        for name in ("dict", "hot"):
-            current = self.state[name]
-            if current:
-                live.add(self.root / (dict_path(current) if name == "dict" else hot_path(current)))
-        live_targets = set()
-        for rs in self.state["repos"].values():
-            for manifest_id in rs["manifests"][-keep:]:
-                path = self.root / manifest_path(manifest_id)
-                if path.exists():
-                    live_targets.add(Manifest.from_compressed(manifest_id, path.read_bytes()).sha256[:16])
-        for path in self.root.glob("patches/*/*.pdp"):
-            if path.stem.split("-")[-1] in live_targets:
-                live.add(path)
-        removed = 0
-        for pattern in ("manifests/*", "dicts/*", "hot/*", "objects/*/*/*", "patches/*/*"):
+        manifests: set[str] = set()
+        live_objects: set[tuple[str, str]] = set()  # (dictionary, object id): far cheaper than paths
+        for repo, rs in self.state["repos"].items():
+            versions = self.archive_log(repo, pruned=True)
+            if cutoff is not None:
+                before = [v for v in versions if v.time < cutoff]
+                kept = before[-1:] + [v for v in versions if v.time >= cutoff]
+            else:
+                kept = versions[-keep:] if keep else versions
+            if kept:
+                rs["history_since"] = kept[0].time
+            manifests.update(v.manifest for v in kept if v.manifest)
+            live.update(self.root / v.raw for v in kept if v.raw)
+            current = self.index.repos.get(repo)
+            if current and current.manifest:
+                manifests.add(current.manifest)
+            rs["manifests"] = [m for m in rs["manifests"] if m in manifests]
+        for manifest_id in manifests:
+            path = self.root / manifest_path(manifest_id)
+            if not path.exists():
+                continue
+            live.add(path)
+            m = Manifest.from_compressed(manifest_id, path.read_bytes())
+            live.add(self.root / dict_path(m.zstd_dict))
+            if m.hot:
+                live.add(self.root / hot_path(m.hot))
+            live_objects.update((m.zstd_dict, i) for i in m.objects)
+        if self.state["dict"]:
+            live.add(self.root / dict_path(self.state["dict"]))
+        if self.state["hot"]:
+            live.add(self.root / hot_path(self.state["hot"]))
+        targets = {state.sha256[:16] for state in self.index.repos.values()}
+        live.update(p for p in self.root.glob("patches/*/*.pdp") if p.stem.split("-")[-1] in targets)
+
+        removed = freed = 0
+        for pattern in ("manifests/*", "dicts/*", "hot/*", "objects/*/*/*", "patches/*/*", "raw/*/*"):
             for path in self.root.glob(pattern):
-                if path not in live:
+                if pattern.startswith("objects/"):
+                    used = (path.parent.parent.name, path.name.removesuffix(".zst")) in live_objects
+                else:
+                    used = path in live
+                if not used:
+                    freed += path.stat().st_size
                     path.unlink()
                     removed += 1
-        for d in sorted(self.root.glob("objects/**/"), reverse=True):
-            if d != self.root / "objects" and not any(d.iterdir()):
-                d.rmdir()
-        log(f"gc: removed {removed} files")
+        for top in ("objects", "raw", "patches"):
+            for d in sorted(self.root.glob(f"{top}/**/"), reverse=True):
+                if d != self.root / top and not any(d.iterdir()):
+                    d.rmdir()
+        for repo in self.state["repos"]:
+            self.publish_history(repo)
+        log(f"gc: removed {removed} files ({freed / 1024 / 1024:.1f} MiB)")
 
 
 def fetch_db(url: str, last_modified: int | None) -> tuple[bytes, int | None] | None:
@@ -504,7 +538,7 @@ def cmd_update(args) -> int:
         store.repo_state(repo)["last_modified"] = last_modified
     store.save()
     if args.keep:
-        store.gc(args.keep)
+        store.gc(keep=args.keep)
         store.save()
     return 0
 
@@ -551,8 +585,10 @@ def cmd_train(args) -> int:
 
 
 def cmd_gc(args) -> int:
+    if (args.keep is None) == (args.days is None):
+        raise SystemExit("error: give one of --days or --keep")
     store = _open_store(args.out)
-    store.gc(args.keep)
+    store.gc(keep=args.keep, days=args.days)
     store.save()
     return 0
 
@@ -611,11 +647,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out", type=Path)
     p.set_defaults(func=cmd_history)
 
-    p = sub.add_parser(
-        "gc", help="remove files no longer referenced by recent manifests (older history can't be rebuilt then)"
-    )
+    p = sub.add_parser("gc", help="delete old versions and the files only they use")
     p.add_argument("out", type=Path)
-    p.add_argument("--keep", type=int, default=4)
+    p.add_argument("--days", type=float, help="keep the versions of the last N days (e.g. 365)")
+    p.add_argument("--keep", type=int, help="keep only the last N versions per repository")
     p.set_defaults(func=cmd_gc)
 
     args = parser.parse_args(argv)

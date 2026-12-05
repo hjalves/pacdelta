@@ -84,8 +84,8 @@ falls back to the buckets.
     raw/<repo>/<sha256>.db              versions that couldn't be split, whole
 
 Everything except `index.json` and `history/` is immutable (patches are
-deleted once their target is no longer current). Nothing else is ever
-deleted, so every version stays available. IDs are truncated SHA-256 hashes
+deleted once their target is no longer current). Other files are only
+deleted by `pacdelta-server gc`, together with the versions using them. IDs are truncated SHA-256 hashes
 of the uncompressed content.
 
 ### Results
@@ -116,9 +116,16 @@ connection:
 
     pacdelta-server update OUT
 
-It keeps every version (about 1.4 GB a year for `core`, `extra` and
-`multilib`). `--keep N` instead deletes everything not needed by the last N
-versions of each repository, and with it their history.
+It keeps every version until told otherwise; to keep a year of history
+(about 1.3 GB for the official repositories and their testing ones), run
+weekly:
+
+    pacdelta-server gc OUT --days 365
+
+That deletes versions older than a year (except the one current a year ago,
+so any time in the last year can still be rebuilt), the files only they use,
+and their entries in the published history. `--keep N` keeps the last N
+versions per repository instead.
 
 `--repos core,extra,multilib,core-testing,...` publishes other repositories
 (default: `core`, `extra` and `multilib`). Several `pacdelta-server`
@@ -158,9 +165,9 @@ a starting point for patches and buckets; the result is always verified.
 
 ### Old versions
 
-The server keeps every version it published (the public server: since
-2026-11-05 for `core`, `extra` and `multilib`, since 2026-11-07 for the
-others):
+The server keeps the versions it published (the public server: the last 365
+days; since 2026-11-05 for `core`, `extra` and `multilib`, since 2026-11-07
+for the others, until those are a year old):
 
     pacdelta-client history extra --since 2026-11-30 --until 2026-12-01
     pacdelta-client get extra --at 2026-12-01            # -> extra-20261130-2234.db

@@ -140,5 +140,8 @@ compressing them against the previous manifest would save most of that if it
 matters. The server also keeps the uncompressed sources of the last 48
 versions to build patches (~420 MB, bounded) and the current patches (~7 MB).
 
-Not done yet: time-based retention for `gc` (which, as it is, would make old
-history unbuildable).
+Retention: `pacdelta-server gc --days 365` (weekly on the public server)
+keeps a year, so the archive should level off around 1.3 GB on disk
+(measured over the first four weeks with all eight repositories: ~100 MB a
+month on disk, 55–60 MB of data; buckets average 1.4 KB, so 4 KiB blocks
+triple their size on disk).
