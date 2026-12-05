@@ -118,7 +118,8 @@ About one in four runs also hit a TCP connect that hung for 132 s (the
 kernel's SYN retry limit; something on the path drops connection attempts
 now and then), and some got TLS errors. Since 0.2.1 the client uses a short
 connect timeout and retries any error for objects; the same sync then takes
-28–38 s every time.
+28–38 s every time. With HTTP/2 enabled on the proxy (2026-12-05), 32
+transfers multiplexed on one connection: 11–15 s.
 
 ## Archive (goal 2)
 
