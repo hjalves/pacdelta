@@ -129,3 +129,7 @@ https://archive.archlinux.org/repos/ (one directory per day with `core.db`,
 - `tools/replay_hourly.py` does the same with hourly snapshots (from
   https://pub.archpkg.org/archlinux-hourly/) for clients syncing at different
   intervals.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

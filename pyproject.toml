@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Fast, byte-exact pacman sync database updates over slow links"
 readme = "README.md"
 requires-python = ">=3.14"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = []
 
 [project.scripts]
