@@ -131,9 +131,36 @@ class EndToEnd(unittest.TestCase):
     def local(self) -> bytes:
         return (self.dbpath / "core.db").read_bytes()
 
-    def test_delta_update(self):
+    def test_patch_update(self):
         self.publish(OLD)
         self.publish(NEW, mtime=1_700_000_123)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        c = self.client()
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "patch")
+        self.assertEqual(result.requests, 1)
+        self.assertLess(result.downloaded, 30 * 1024)
+        self.assertEqual(self.local(), NEW.read_bytes())
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_123)
+
+    def test_corrupt_patch_falls_back_to_buckets(self):
+        self.publish(OLD)
+        self.publish(NEW)
+        for path in (self.out / "patches").rglob("*.pdp"):
+            data = bytearray(path.read_bytes())
+            data[-20] ^= 0xFF
+            path.write_bytes(bytes(data))
+        shutil.copy(OLD, self.dbpath / "core.db")
+        c = self.client()
+        index, _ = c.fetch_index()
+        self.assertEqual(c.sync_repo("core", index).status, "delta")
+        self.assertEqual(self.local(), NEW.read_bytes())
+
+    def test_bucket_update(self):
+        self.publish(OLD)
+        self.publish(NEW, mtime=1_700_000_123)
+        shutil.rmtree(self.out / "patches")  # client too far behind for a patch
         shutil.copy(OLD, self.dbpath / "core.db")
 
         c = self.client()

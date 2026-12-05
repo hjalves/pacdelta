@@ -34,7 +34,9 @@ from .manifest import (
     hot_path,
     manifest_path,
     object_path,
+    patch_path,
 )
+from .patch import PatchError, apply_patch, normalize, read_header
 
 DEFAULT_DBPATH = Path("/var/lib/pacman/sync")
 DEFAULT_CACHE = Path("/var/cache/pacdelta")
@@ -138,7 +140,7 @@ def write_db(path: Path, data: bytes, mtime: int | None) -> None:
 @dataclass
 class Result:
     repo: str
-    status: str  # "current", "delta", "mirror"
+    status: str  # "current", "patch", "delta", "mirror"
     downloaded: int = 0
     requests: int = 0
     size: int = 0
@@ -167,6 +169,26 @@ class Client:
             return sha256((self.dbpath / f"{repo}.db").read_bytes())
         except FileNotFoundError:
             return None
+
+    def try_patch(self, repo: str, target: str) -> Result | None:
+        """Update with a single patch from our exact version, if the server has one."""
+        local = (self.dbpath / f"{repo}.db").read_bytes()
+        try:
+            data = fetch(self.url(patch_path(repo, sha256(local), target)))
+        except FetchError:
+            return None  # no patch for our version (e.g. too old): use the buckets
+        try:
+            header, frame = read_header(data)
+            if header.from_sha256 != sha256(local) or header.to_sha256 != target:
+                raise PatchError("patch is for other versions")
+            db = gzip_compress(apply_patch(normalize(gzip_decompress(local)), header, frame), header.gzip_level)
+            if len(db) != header.to_size or sha256(db) != target:
+                raise PatchError("patched database does not match the official checksum")
+        except (PatchError, OSError, EOFError) as e:
+            log(f"{repo}: patch failed ({e}), using buckets")
+            return None
+        write_db(self.dbpath / f"{repo}.db", db, header.last_modified)
+        return Result(repo, "patch", len(data), 1, len(db))
 
     def cached(self, path: str) -> tuple[bytes, int]:
         """Fetch an immutable file through the local cache. Returns (data, bytes downloaded)."""
@@ -276,13 +298,16 @@ class Client:
             # Nothing to build on (or the server could not split this snapshot):
             # one request for the full file is cheaper than every bucket.
             return self.from_mirror(repo)
+        patched = self.try_patch(repo, state.sha256)
+        if patched is not None:
+            return patched
         try:
             db, manifest, downloaded, requests = self.build(state.manifest)
         except (UnsupportedDatabase, FormatError, FetchError) as e:
             log(f"{repo}: delta failed ({e}), falling back to the mirror")
             return self.from_mirror(repo)
         write_db(self.dbpath / f"{repo}.db", db, manifest.last_modified)
-        return Result(repo, "delta", downloaded, requests, len(db))
+        return Result(repo, "delta", downloaded, requests + 1, len(db))  # + the missing patch
 
 
 def select_repos(index: Index, dbpath: Path, requested: list[str] | None) -> list[str]:
@@ -311,7 +336,7 @@ def cmd_sync(args) -> int:
             if r.status == "current":
                 print(f" {repo} is up to date")
             else:
-                via = "delta" if r.status == "delta" else "mirror"
+                via = {"patch": "patch", "delta": "buckets", "mirror": "mirror"}[r.status]
                 print(f" {repo}: {human(r.downloaded)} via {via} ({r.requests} requests), db {human(r.size)}")
     client.prune_cache()
     log(f"total {human(total)} in {requests} requests, {time.monotonic() - start:.1f}s")

@@ -51,13 +51,13 @@ def main():
         for r in REPOS:
             shutil.copy(start / f"{r}.db", dbpath / f"{r}.db")
         clients[h] = {"dbpath": dbpath, "cache": work / f"every-{h}h" / "cache", "bytes": 0, "requests": 0,
-                      "full": 0, "syncs": 0, "updates": 0}
+                      "full": 0, "syncs": 0, "updates": 0, "patches": 0}
     # Warm the caches (dictionary, hot list) so they don't count as daily cost.
     for c in clients.values():
         cl = client.Client(out.as_uri(), c["dbpath"], None, c["cache"])
         index, _ = cl.fetch_index()
         for r in REPOS:
-            assert cl.sync_repo(r, index).status in ("current", "delta")
+            assert cl.sync_repo(r, index).status in ("current", "patch", "delta")
 
     pending = list(events)
     tick = first
@@ -88,8 +88,10 @@ def main():
             c["syncs"] += 1
             for r in REPOS:
                 result = cl.sync_repo(r, index)
-                assert result.status in ("current", "delta"), result
-                if result.status == "delta":
+                assert result.status in ("current", "patch", "delta"), result
+                if result.status == "patch":
+                    c["patches"] += 1
+                if result.status in ("patch", "delta"):
                     c["bytes"] += result.downloaded
                     c["requests"] += result.requests
                     c["full"] += result.size
@@ -99,7 +101,8 @@ def main():
     for h, c in clients.items():
         print(
             f"every {h:2}h: {c['bytes'] / days / 1024:6.0f} KiB/day in {c['requests'] / days:5.0f} requests/day "
-            f"({c['syncs'] / days:.0f} syncs, {c['updates'] / days:.1f} db updates/day); "
+            f"({c['syncs'] / days:.0f} syncs, {c['updates'] / days:.1f} db updates/day, "
+            f"{c['patches'] / max(c['updates'], 1):.0%} by patch); "
             f"full downloads would be {c['full'] / days / 1024:.0f} KiB/day"
         )
 

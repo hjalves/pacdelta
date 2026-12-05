@@ -38,7 +38,9 @@ from .manifest import (
     hot_path,
     manifest_path,
     object_path,
+    patch_path,
 )
+from .patch import PatchError, PatchHeader, make_patch, normalize
 
 DEFAULT_MIRROR = "https://geo.mirror.pkgbuild.com/$repo/os/$arch"
 DEFAULT_REPOS = ("core", "extra", "multilib")
@@ -55,7 +57,10 @@ DEFAULT_SETTINGS = {
     "families": True,  # also cut where the name prefix changes
     "hot_min": 2,  # bases that changed on >= hot_min distinct days ...
     "hot_days": 28,  # ... within the last hot_days days get their own chunk (hot_min=0: off)
+    "patch_versions": 48,  # publish patches from this many previous versions (0: off)
 }
+PATCH_LEVEL_LATEST = 19  # patch from the previous version: what hourly clients use
+PATCH_LEVEL_OLDER = 9  # patches from older versions: ~25% larger, ~40x faster to make
 
 
 def log(msg: str) -> None:
@@ -94,9 +99,11 @@ class Store:
     # --- state ---------------------------------------------------------------
 
     def repo_state(self, repo: str) -> dict:
-        return self.state["repos"].setdefault(
+        rs = self.state["repos"].setdefault(
             repo, {"last_modified": None, "manifests": [], "bases": {}, "changes": []}
         )
+        rs.setdefault("versions", [])  # recent versions kept for patches, oldest first
+        return rs
 
     def save(self) -> None:
         self.index.updated = int(time.time())
@@ -105,6 +112,9 @@ class Store:
 
     def local_db(self, repo: str) -> Path:
         return self.private / f"{repo}.db"
+
+    def history_db(self, repo: str, digest: str) -> Path:
+        return self.private / "history" / repo / f"{digest[:16]}.db"
 
     @property
     def hot_bases(self) -> frozenset[bytes]:
@@ -239,7 +249,68 @@ class Store:
             f"{repo}: published {digest[:12]} ({len(split.packages)} packages, {len(ids)} buckets), "
             f"{new_objects} new objects ({new_bytes / 1024:.1f} KiB), manifest {len(data) / 1024:.1f} KiB"
         )
+        self.publish_patches(repo, raw, tar, manifest, manifest_id, len(data))
         return state
+
+    def bucket_cost(self, manifest: Manifest, manifest_size: int, old_manifest_id: str | None) -> int:
+        """Bytes a client on the old version downloads via the bucket path."""
+        have: set[str] = set()
+        if old_manifest_id and (path := self.root / manifest_path(old_manifest_id)).exists():
+            have = set(Manifest.from_compressed(old_manifest_id, path.read_bytes()).objects)
+        return manifest_size + sum(
+            (self.root / object_path(manifest.zstd_dict, i)).stat().st_size for i in set(manifest.objects) - have
+        )
+
+    def publish_patches(
+        self, repo: str, raw: bytes, tar: bytes, manifest: Manifest, manifest_id: str, manifest_size: int
+    ) -> None:
+        """Publish patches to this version from recent versions, and remember this one."""
+        rs = self.repo_state(repo)
+        keep = self.state["settings"]["patch_versions"]
+        if keep <= 0:
+            return
+        previous = [v for v in rs["versions"] if v["sha256"] != manifest.sha256]
+        written = skipped = total = 0
+        new_norm = normalize(tar)
+        for age, version in enumerate(reversed(previous[-keep:]), start=1):
+            old_path = self.history_db(repo, version["sha256"])
+            if not old_path.exists():
+                continue
+            header = PatchHeader(
+                from_sha256=version["sha256"],
+                to_sha256=manifest.sha256,
+                to_size=manifest.size,
+                owner=manifest.owner,
+                gzip_level=manifest.gzip_level,
+                last_modified=manifest.last_modified,
+                window_log=0,
+            )
+            level = PATCH_LEVEL_LATEST if age == 1 else PATCH_LEVEL_OLDER
+            try:
+                data = make_patch(normalize(gzip_decompress(old_path.read_bytes())), new_norm, header, level)
+            except (PatchError, OSError, EOFError) as e:
+                log(f"{repo}: no patch from {version['sha256'][:12]}: {e}")
+                continue
+            if len(data) >= self.bucket_cost(manifest, manifest_size, version.get("manifest")):
+                skipped += 1  # the bucket path is cheaper for clients this far behind
+                continue
+            write_atomic(self.root / patch_path(repo, version["sha256"], manifest.sha256), data)
+            written += 1
+            total += len(data)
+        if written or skipped:
+            log(f"{repo}: {written} patches ({total / 1024:.1f} KiB), {skipped} skipped as larger than buckets")
+        # Only patches to the current version are useful; a client that read
+        # the previous index.json just falls back to the buckets.
+        current = f"-{manifest.sha256[:16]}.pdp"
+        for path in (self.root / "patches" / repo).glob("*.pdp"):
+            if not path.name.endswith(current):
+                path.unlink(missing_ok=True)
+
+        write_atomic(self.history_db(repo, manifest.sha256), raw)
+        rs["versions"] = previous + [{"sha256": manifest.sha256, "manifest": manifest_id}]
+        for old in rs["versions"][:-keep]:
+            self.history_db(repo, old["sha256"]).unlink(missing_ok=True)
+        rs["versions"] = rs["versions"][-keep:]
 
     def republish(self) -> None:
         """Publish the current databases again, e.g. after retraining."""
@@ -266,8 +337,17 @@ class Store:
             current = self.state[name]
             if current:
                 live.add(self.root / (dict_path(current) if name == "dict" else hot_path(current)))
+        live_targets = set()
+        for rs in self.state["repos"].values():
+            for manifest_id in rs["manifests"][-keep:]:
+                path = self.root / manifest_path(manifest_id)
+                if path.exists():
+                    live_targets.add(Manifest.from_compressed(manifest_id, path.read_bytes()).sha256[:16])
+        for path in self.root.glob("patches/*/*.pdp"):
+            if path.stem.split("-")[-1] in live_targets:
+                live.add(path)
         removed = 0
-        for pattern in ("manifests/*", "dicts/*", "hot/*", "objects/*/*/*"):
+        for pattern in ("manifests/*", "dicts/*", "hot/*", "objects/*/*/*", "patches/*/*"):
             for path in self.root.glob(pattern):
                 if path not in live:
                     path.unlink()

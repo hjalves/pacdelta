@@ -43,7 +43,7 @@ def sync(out: Path, previous: Path, cache: Path) -> tuple[int, int, int]:
         total, requests, full = index_size, 1, 0
         for r in REPOS:
             result = c.sync_repo(r, index)
-            assert result.status in ("delta", "current"), result
+            assert result.status in ("patch", "delta", "current"), result
             assert (dbpath / f"{r}.db").read_bytes() == (Path(out) / ".pacdelta" / f"{r}.db").read_bytes()
             total += result.downloaded
             requests += result.requests

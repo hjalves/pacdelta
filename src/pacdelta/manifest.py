@@ -7,6 +7,8 @@ Server layout (all paths relative to the base URL):
     objects/<dict>/<id[:2]>/<id>.zst    buckets, compressed with dictionary <dict>
     dicts/<id>.zdict                    zstd dictionaries
     hot/<id>.zst                        lists of frequently updated pkgbases
+    patches/<repo>/<from>-<to>.pdp      patches between versions (see patch.py),
+                                        named by SHA-256 prefixes of the .db files
 
 Everything but index.json is immutable. IDs are truncated SHA-256 hashes of
 the *uncompressed* content, so a client can tell which buckets it already has
@@ -146,3 +148,7 @@ def dict_path(dict_id: str) -> str:
 
 def hot_path(hot_id: str) -> str:
     return f"hot/{hot_id}.zst"
+
+
+def patch_path(repo: str, from_sha256: str, to_sha256: str) -> str:
+    return f"patches/{repo}/{from_sha256[:16]}-{to_sha256[:16]}.pdp"
