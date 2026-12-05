@@ -6,11 +6,12 @@ followed by a `<name>-<ver>-<rel>/desc` file, sorted bytewise by name. All
 entries carry the same owner (the developer who last ran the repo update),
 and the archive is padded with zeros up to a 10240-byte record.
 
-Packages are distributed over a fixed number of buckets by a hash of their
-package name, so an updated package stays in the same bucket. A bucket is the
-concatenation of its packages' entries with the owner fields cleared, which
-keeps buckets of unchanged packages identical even when another developer
-regenerates the database. A bucket is identified by the hash of its content.
+Packages are grouped into buckets ("chunks") so that packages which tend to
+change together share a bucket and stable packages don't share one with
+frequently changing ones (see `make_buckets`). A bucket is the concatenation
+of its packages' entries with the owner fields cleared, which keeps buckets of
+unchanged packages identical even when another developer regenerates the
+database. A bucket is identified by the hash of its content.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from .tar import (
     with_owner,
 )
 
-ID_LENGTH = 24  # hex digits of SHA-256 used for content IDs (96 bits)
+ID_LENGTH = 16  # hex digits of SHA-256 used for content IDs (64 bits)
 GZIP_LEVEL = 6
 
 
@@ -53,6 +54,7 @@ def sha256(data: bytes) -> str:
 class Package:
     dirname: bytes  # e.g. b"acl-2.4.0-1"
     name: bytes  # package name from %NAME%, e.g. b"acl"
+    base: bytes  # pkgbase from %BASE% (the name if absent)
     entries: tuple[Entry, ...]  # owner fields cleared
 
     def to_bytes(self) -> bytes:
@@ -66,16 +68,25 @@ class SplitDatabase:
     tar_size: int  # length of the uncompressed archive, padding included
 
 
-def _desc_name(desc: bytes, dirname: bytes) -> bytes:
+def _desc_field(desc: bytes, key: bytes) -> bytes | None:
+    header = b"%" + key + b"%\n"
     for block in desc.split(b"\n\n"):
-        if block.startswith(b"%NAME%\n"):
-            name = block[len(b"%NAME%\n") :].strip(b"\n")
-            if name and b"\n" not in name:
-                return name
-    raise UnsupportedDatabase(f"no %NAME% in {dirname.decode(errors='replace')}/desc")
+        if block.startswith(header):
+            value = block[len(header) :].strip(b"\n")
+            if value and b"\n" not in value:
+                return value
+    return None
 
 
-def _group_packages(entries: list[Entry]) -> list[tuple[bytes, list[Entry]]]:
+def _package(dirname: bytes, entries: list[Entry] | tuple[Entry, ...]) -> Package:
+    desc = entries[1].contents
+    name = _desc_field(desc, b"NAME")
+    if name is None:
+        raise UnsupportedDatabase(f"no %NAME% in {dirname.decode(errors='replace')}/desc")
+    return Package(dirname, name, _desc_field(desc, b"BASE") or name, tuple(entries))
+
+
+def _group_packages(entries: list[Entry], *, check_order: bool = True) -> list[tuple[bytes, list[Entry]]]:
     """Group archive entries per package directory, enforcing the official layout."""
     groups: list[tuple[bytes, list[Entry]]] = []
     for entry in entries:
@@ -84,7 +95,7 @@ def _group_packages(entries: list[Entry]) -> list[tuple[bytes, list[Entry]]]:
             if not name.endswith(b"/") or name.count(b"/") != 1:
                 raise UnsupportedDatabase(f"unexpected directory entry {name!r}")
             dirname = name[:-1]
-            if groups and dirname <= groups[-1][0]:
+            if check_order and groups and dirname <= groups[-1][0]:
                 raise UnsupportedDatabase(f"entries not sorted at {name!r}")
             groups.append((dirname, [entry]))
         elif entry.type == TYPE_FILE:
@@ -124,21 +135,73 @@ def split_tar(tar: bytes) -> SplitDatabase:
             if with_owner(stripped, owner) != entry.header:
                 raise UnsupportedDatabase(f"header of {entry.name!r} does not round-trip")
             normalized.append(Entry(stripped, entry.data))
-        packages.append(Package(dirname, _desc_name(group[1].contents, dirname), tuple(normalized)))
+        packages.append(_package(dirname, normalized))
     return SplitDatabase(packages, owner, len(tar))
 
 
-def bucket_of(name: bytes, bucket_count: int) -> int:
-    digest = hashlib.blake2b(name, digest_size=8).digest()
-    return int.from_bytes(digest, "big") % bucket_count
+def _hash64(data: bytes) -> int:
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "big")
 
 
-def make_buckets(packages: Iterable[Package], bucket_count: int) -> list[bytes]:
-    """Distribute packages into buckets. Empty buckets are empty byte strings."""
-    parts: list[list[bytes]] = [[] for _ in range(bucket_count)]
-    for pkg in packages:  # already sorted, so each bucket stays sorted
-        parts[bucket_of(pkg.name, bucket_count)].append(pkg.to_bytes())
-    return [b"".join(p) for p in parts]
+def _family(base: bytes) -> bytes:
+    return base.split(b"-", 1)[0] if b"-" in base else b""
+
+
+@dataclass(frozen=True)
+class Chunking:
+    """Parameters of the bucket layout; published in every manifest.
+
+    Packages are grouped by pkgbase (split packages always change together),
+    bases are sorted by name and the sorted list is cut into chunks. Sorting
+    by name keeps related packages together (python-*, haskell-*, kf6 and
+    friends, firmware, ...), which tend to be rebuilt at the same time.
+
+    Cuts are content-defined, so adding or removing a base only changes its
+    own chunk:
+      - after a base whose 64-bit hash is below `cut_below` (with
+        cut_below = 2**64 / n, chunks hold n bases on average)
+      - where the name family (prefix before the first '-') changes, if
+        `families` is set
+      - around every base in `hot`, so frequently updated bases don't drag
+        stable neighbours along
+    """
+
+    cut_below: int
+    families: bool = False
+    hot: frozenset[bytes] = frozenset()
+
+    @classmethod
+    def average(cls, avg_bases: float, **kwargs) -> Chunking:
+        return cls(cut_below=int(2**64 / avg_bases), **kwargs)
+
+    def make_chunks(self, packages: Iterable[Package]) -> list[list[Package]]:
+        by_base: dict[bytes, list[Package]] = {}
+        for pkg in packages:
+            by_base.setdefault(pkg.base, []).append(pkg)
+        bases = sorted(by_base)
+        chunks: list[list[Package]] = []
+        current: list[Package] = []
+        for i, base in enumerate(bases):
+            nxt = bases[i + 1] if i + 1 < len(bases) else None
+            if base in self.hot and current:
+                chunks.append(current)
+                current = []
+            current.extend(sorted(by_base[base], key=lambda p: p.dirname))
+            if (
+                nxt is None
+                or _hash64(base) < self.cut_below
+                or base in self.hot
+                or nxt in self.hot
+                or (self.families and _family(base) != _family(nxt))
+            ):
+                chunks.append(current)
+                current = []
+        return chunks
+
+
+def make_buckets(packages: Iterable[Package], chunking: Chunking) -> list[bytes]:
+    """Serialize the chunks of a database: one byte string per bucket."""
+    return [b"".join(p.to_bytes() for p in chunk) for chunk in chunking.make_chunks(packages)]
 
 
 def parse_bucket(bucket: bytes) -> list[Package]:
@@ -146,10 +209,7 @@ def parse_bucket(bucket: bytes) -> list[Package]:
         entries, _ = iter_entries(bucket, archive=False)
     except TarError as e:
         raise UnsupportedDatabase(f"corrupt bucket: {e}") from e
-    return [
-        Package(dirname, _desc_name(group[1].contents, dirname), tuple(group))
-        for dirname, group in _group_packages(entries)
-    ]
+    return [_package(dirname, group) for dirname, group in _group_packages(entries, check_order=False)]
 
 
 def assemble_tar(buckets: Iterable[bytes], owner: bytes, tar_size: int) -> bytes:

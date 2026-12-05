@@ -30,8 +30,12 @@ class RoundTrip(unittest.TestCase):
             raw = path.read_bytes()
             tar = db.gzip_decompress(raw)
             split = db.split_tar(tar)
-            for count in (1, 7, 1024):
-                buckets = db.make_buckets(split.packages, count)
+            for chunking in (
+                db.Chunking.average(1),
+                db.Chunking.average(3, families=True),
+                db.Chunking.average(1000, hot=frozenset({b"linux", b"glibc"})),
+            ):
+                buckets = db.make_buckets(split.packages, chunking)
                 self.assertEqual(db.assemble_tar(buckets, split.owner, split.tar_size), tar)
             self.assertEqual(db.gzip_compress(tar), raw)
 
@@ -41,11 +45,40 @@ class RoundTrip(unittest.TestCase):
         a = db.split_tar(db.gzip_decompress(raw))
         b = db.split_tar(db.gzip_decompress(reown(raw, other)))
         self.assertNotEqual(a.owner, b.owner)
-        self.assertEqual(db.make_buckets(a.packages, 64), db.make_buckets(b.packages, 64))
+        chunking = db.Chunking.average(3)
+        self.assertEqual(db.make_buckets(a.packages, chunking), db.make_buckets(b.packages, chunking))
 
-    def test_package_stays_in_its_bucket(self):
-        self.assertEqual(db.bucket_of(b"linux", 1024), db.bucket_of(b"linux", 1024))
-        self.assertLess(db.bucket_of(b"linux", 1024), 1024)
+
+class Chunks(unittest.TestCase):
+    def setUp(self):
+        self.packages = db.split_tar(db.gzip_decompress(NEW.read_bytes())).packages
+
+    def bases(self, chunks):
+        return [sorted({p.base for p in chunk}) for chunk in chunks]
+
+    def test_split_packages_stay_together(self):
+        for chunk in db.Chunking.average(1).make_chunks(self.packages):
+            self.assertEqual(len({p.base for p in chunk}), 1)
+        self.assertTrue(any(len(c) > 1 for c in db.Chunking.average(1).make_chunks(self.packages)))
+
+    def test_removing_a_base_only_touches_its_neighbourhood(self):
+        chunking = db.Chunking.average(3)
+        before = {db.content_id(b) for b in db.make_buckets(self.packages, chunking)}
+        victim = self.packages[len(self.packages) // 2].base
+        after = db.make_buckets([p for p in self.packages if p.base != victim], chunking)
+        changed = [b for b in after if db.content_id(b) not in before]
+        self.assertLessEqual(len(changed), 1)  # the victim's chunk (possibly merged with the next)
+        self.assertGreater(len(before), 50)
+
+    def test_hot_bases_get_their_own_chunk(self):
+        chunking = db.Chunking.average(1000, hot=frozenset({b"linux", b"systemd"}))
+        bases = self.bases(chunking.make_chunks(self.packages))
+        self.assertIn([b"linux"], bases)
+        self.assertIn([b"systemd"], bases)
+
+    def test_family_cuts(self):
+        for bases in self.bases(db.Chunking.average(1000, families=True).make_chunks(self.packages)):
+            self.assertEqual(len({b.split(b"-", 1)[0] if b"-" in b else b"" for b in bases}), 1)
 
     def test_rejects_split_depends_layout(self):
         buf = io.BytesIO()
@@ -73,15 +106,27 @@ class EndToEnd(unittest.TestCase):
         shutil.copy(NEW, self.mirror / "core.db")
         self.mirror_url = (self.tmp / "mirror").as_uri() + "/$repo/os/$arch"
         self.server_url = self.out.as_uri()
+        self.cache = self.tmp / "cache"
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
     def publish(self, path: Path, mtime: int = 1_700_000_000):
-        server.main(["import", str(self.out), "core", str(path), "--mtime", str(mtime)])
+        staged = self.tmp / "staging" / "core.db"
+        staged.parent.mkdir(exist_ok=True)
+        shutil.copy(path, staged)
+        server.main(["import", str(self.out), str(staged), "--mtime", str(mtime)])
+
+    def client(self) -> client.Client:
+        return client.Client(self.server_url, self.dbpath, None, self.cache)
 
     def sync(self, *extra: str) -> int:
-        return client.main(["sync", "--server", self.server_url, "--dbpath", str(self.dbpath), *extra])
+        args = ["sync", "--server", self.server_url, "--dbpath", str(self.dbpath), "--cache", str(self.cache)]
+        return client.main([*args, *extra])
+
+    def manifest(self) -> Manifest:
+        manifest_id = Index.from_bytes((self.out / "index.json").read_bytes()).repos["core"].manifest
+        return Manifest.from_compressed(manifest_id, (self.out / manifest_path(manifest_id)).read_bytes())
 
     def local(self) -> bytes:
         return (self.dbpath / "core.db").read_bytes()
@@ -91,18 +136,15 @@ class EndToEnd(unittest.TestCase):
         self.publish(NEW, mtime=1_700_000_123)
         shutil.copy(OLD, self.dbpath / "core.db")
 
-        c = client.Client(self.server_url, self.dbpath, None)
+        c = self.client()
         index, _ = c.fetch_index()
         result = c.sync_repo("core", index)
         self.assertEqual(result.status, "delta")
         self.assertEqual(self.local(), NEW.read_bytes())
         self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_123)
 
-        manifest = Manifest.from_compressed(
-            index.repos["core"].manifest, (self.out / manifest_path(index.repos["core"].manifest)).read_bytes()
-        )
-        nonempty = sum(1 for i in manifest.objects if i)
-        self.assertLess(result.requests - 1, nonempty)  # fetched only some buckets
+        self.assertLess(result.requests, len(self.manifest().objects) / 2)  # fetched only some buckets
+        self.assertTrue(any((self.cache / "dicts").iterdir()))
 
         self.assertEqual(c.sync_repo("core", index).status, "current")
         self.assertFalse((self.tmp / "pacman" / "db.lck").exists())
@@ -124,12 +166,10 @@ class EndToEnd(unittest.TestCase):
     def test_corrupt_object_falls_back_to_mirror(self):
         self.publish(NEW)
         shutil.copy(OLD, self.dbpath / "core.db")
-        index = Index.from_bytes((self.out / "index.json").read_bytes())
-        manifest_id = index.repos["core"].manifest
-        manifest = Manifest.from_compressed(manifest_id, (self.out / manifest_path(manifest_id)).read_bytes())
-        old_ids = set(client.Client(self.server_url, self.dbpath, None).local_buckets(manifest.bucket_count))
-        victim = next(i for i in manifest.objects if i and i not in old_ids)
-        (self.out / object_path(victim)).write_bytes(b"garbage")
+        manifest = self.manifest()
+        old_ids = set(self.client().local_buckets(manifest, frozenset()))
+        victim = next(i for i in manifest.objects if i not in old_ids)
+        (self.out / object_path(manifest.zstd_dict, victim)).write_bytes(b"garbage")
         self.assertEqual(self.sync("--mirror", self.mirror_url), 0)
         self.assertEqual(self.local(), NEW.read_bytes())
 
@@ -139,6 +179,21 @@ class EndToEnd(unittest.TestCase):
         self.publish(weird)
         index = Index.from_bytes((self.out / "index.json").read_bytes())
         self.assertIsNone(index.repos["core"].manifest)
+
+    def test_retrain_hot_list_and_dictionary(self):
+        self.publish(OLD)
+        self.publish(NEW)
+        old_dict = self.manifest().zstd_dict
+        server.main(["config", str(self.out), "--set", "hot_min=1", "--set", "avg_bases=8"])
+        server.main(["train", str(self.out), "--hot", "--dict"])
+        manifest = self.manifest()
+        self.assertIsNotNone(manifest.hot)
+        self.assertNotEqual(manifest.zstd_dict, old_dict)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.local(), NEW.read_bytes())
+        server.main(["gc", str(self.out), "--keep", "1"])
+        self.assertFalse((self.out / "objects" / old_dict).exists())
 
     def test_gc_keeps_recent_objects(self):
         self.publish(OLD)

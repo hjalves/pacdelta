@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import argparse
 import email.utils
+import hashlib
 import json
 import os
 import sys
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from compression import zstd
 from pathlib import Path
 
 from . import __version__
 from .db import (
     GZIP_LEVEL,
+    Chunking,
+    Package,
     UnsupportedDatabase,
     assemble_tar,
     content_id,
@@ -25,14 +29,33 @@ from .db import (
     sha256,
     split_tar,
 )
-from .manifest import Index, Manifest, RepoState, manifest_path, object_path
+from .manifest import (
+    Index,
+    Manifest,
+    RepoState,
+    dict_path,
+    encode_hot,
+    hot_path,
+    manifest_path,
+    object_path,
+)
 
 DEFAULT_MIRROR = "https://geo.mirror.pkgbuild.com/$repo/os/$arch"
 DEFAULT_REPOS = ("core", "extra", "multilib")
 ARCH = "x86_64"
-DEFAULT_BUCKETS = 1024
-STATE_FILE = ".pacdelta-state.json"
+PRIVATE_DIR = ".pacdelta"
 OBJECT_LEVEL = 19
+DICT_SIZE = 112 * 1024
+HISTORY_DAYS = 120  # days of changed-base history kept for training
+MANIFEST_HISTORY = 100  # manifest IDs remembered per repo (for gc)
+
+# Defaults chosen on 40 days of extra.db history (see tools/layout_research.py).
+DEFAULT_SETTINGS = {
+    "avg_bases": 2.0,  # average pkgbases per chunk
+    "families": True,  # also cut where the name prefix changes
+    "hot_min": 2,  # bases that changed on >= hot_min distinct days ...
+    "hot_days": 28,  # ... within the last hot_days days get their own chunk (hot_min=0: off)
+}
 
 
 def log(msg: str) -> None:
@@ -46,55 +69,148 @@ def write_atomic(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def base_digests(packages: list[Package]) -> dict[str, str]:
+    """A digest of each pkgbase's packages, to detect which bases changed."""
+    h: dict[bytes, hashlib._Hash] = {}
+    for pkg in packages:
+        h.setdefault(pkg.base, hashlib.sha256()).update(pkg.to_bytes())
+    return {base.decode(errors="surrogateescape"): d.hexdigest()[:16] for base, d in h.items()}
+
+
 class Store:
+    """The published directory plus the server's private state in .pacdelta/."""
+
     def __init__(self, root: Path):
         self.root = root
-        self.state_path = root / STATE_FILE
-        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {"repos": {}}
+        self.private = root / PRIVATE_DIR
+        self.state_path = self.private / "state.json"
+        if self.state_path.exists():
+            self.state = json.loads(self.state_path.read_text())
+        else:
+            self.state = {"settings": dict(DEFAULT_SETTINGS), "dict": None, "hot": None, "repos": {}}
         index_path = root / "index.json"
         self.index = Index.from_bytes(index_path.read_bytes()) if index_path.exists() else Index(ARCH, 0)
 
+    # --- state ---------------------------------------------------------------
+
     def repo_state(self, repo: str) -> dict:
-        return self.state["repos"].setdefault(repo, {"last_modified": None, "history": []})
+        return self.state["repos"].setdefault(
+            repo, {"last_modified": None, "manifests": [], "bases": {}, "changes": []}
+        )
 
     def save(self) -> None:
         self.index.updated = int(time.time())
         write_atomic(self.root / "index.json", self.index.to_bytes())
         write_atomic(self.state_path, (json.dumps(self.state, indent=1) + "\n").encode())
 
-    def publish(self, repo: str, raw: bytes, last_modified: int | None, bucket_count: int) -> RepoState:
+    def local_db(self, repo: str) -> Path:
+        return self.private / f"{repo}.db"
+
+    @property
+    def hot_bases(self) -> frozenset[bytes]:
+        hot_id = self.state["hot"]
+        if not hot_id:
+            return frozenset()
+        raw = zstd.decompress((self.root / hot_path(hot_id)).read_bytes())
+        return frozenset(raw.split(b"\n")) if raw else frozenset()
+
+    def chunking(self) -> Chunking:
+        s = self.state["settings"]
+        return Chunking.average(s["avg_bases"], families=s["families"], hot=self.hot_bases)
+
+    def zstd_dict(self) -> zstd.ZstdDict:
+        return zstd.ZstdDict((self.root / dict_path(self.state["dict"])).read_bytes())
+
+    # --- training ------------------------------------------------------------
+
+    def train_dict(self) -> None:
+        """Train the zstd dictionary on the packages of all known databases."""
+        samples = []
+        for repo in self.state["repos"]:
+            path = self.local_db(repo)
+            if path.exists():
+                samples += [p.to_bytes() for p in split_tar(gzip_decompress(path.read_bytes())).packages]
+        if not samples:
+            raise SystemExit("error: no database published yet, nothing to train on")
+        data = zstd.train_dict(samples, DICT_SIZE).dict_content
+        dict_id = content_id(data)
+        write_atomic(self.root / dict_path(dict_id), data)
+        log(f"dictionary {dict_id}: {len(data) // 1024} KiB from {len(samples)} packages")
+        self.state["dict"] = dict_id
+
+    def train_hot(self) -> None:
+        """Recompute the hot list from the recorded change history."""
+        s = self.state["settings"]
+        hot: set[bytes] = set()
+        if s["hot_min"] > 0:
+            for rs in self.state["repos"].values():
+                if not rs["changes"]:
+                    continue
+                since = rs["changes"][-1]["time"] - s["hot_days"] * 86400
+                days = {(b, c["time"] // 86400) for c in rs["changes"] if c["time"] > since for b in c["bases"]}
+                counts = Counter(b for b, _ in days)
+                hot |= {b.encode(errors="surrogateescape") for b, c in counts.items() if c >= s["hot_min"]}
+        if not hot:
+            self.state["hot"] = None
+            log("hot list: empty")
+            return
+        hot_id, data = encode_hot(frozenset(hot))
+        write_atomic(self.root / hot_path(hot_id), data)
+        self.state["hot"] = hot_id
+        log(f"hot list {hot_id}: {len(hot)} bases")
+
+    # --- publishing ----------------------------------------------------------
+
+    def publish(self, repo: str, raw: bytes, last_modified: int | None, *, force: bool = False) -> RepoState:
         """Split one database snapshot and publish its manifest and new objects."""
         digest = sha256(raw)
         current = self.index.repos.get(repo)
-        if current and current.sha256 == digest:
+        if current and current.sha256 == digest and not force:
             log(f"{repo}: unchanged ({digest[:12]})")
             return current
 
+        rs = self.repo_state(repo)
         state = RepoState(digest, len(raw), None)
         try:
             tar = gzip_decompress(raw)
             split = split_tar(tar)
-            buckets = make_buckets(split.packages, bucket_count)
-            # Refuse to publish anything a client could not turn back into
-            # exactly the official file.
-            if gzip_compress(assemble_tar(buckets, split.owner, split.tar_size), GZIP_LEVEL) != raw:
-                raise UnsupportedDatabase(f"not reproducible with gzip -{GZIP_LEVEL} -n")
         except (UnsupportedDatabase, OSError, EOFError) as e:
             log(f"{repo}: WARNING: publishing without delta, clients will use the mirror: {e}")
             self.index.repos[repo] = state
             return state
 
+        # Record which bases changed (training data for the hot list).
+        bases = base_digests(split.packages)
+        if rs["bases"] and bases != rs["bases"]:
+            when = last_modified if last_modified is not None else int(time.time())
+            changed = sorted(b for b, d in bases.items() if rs["bases"].get(b) != d)
+            rs["changes"] = [c for c in rs["changes"] if c["time"] > when - HISTORY_DAYS * 86400]
+            rs["changes"].append({"time": when, "bases": changed})
+        rs["bases"] = bases
+        write_atomic(self.local_db(repo), raw)
+
+        if self.state["dict"] is None:
+            self.train_dict()
+
+        chunking = self.chunking()
+        buckets = make_buckets(split.packages, chunking)
+        # Refuse to publish anything a client could not turn back into
+        # exactly the official file.
+        if gzip_compress(assemble_tar(buckets, split.owner, split.tar_size), GZIP_LEVEL) != raw:
+            log(f"{repo}: WARNING: not reproducible with gzip -{GZIP_LEVEL} -n, clients will use the mirror")
+            self.index.repos[repo] = state
+            return state
+
+        dict_id = self.state["dict"]
+        zdict = self.zstd_dict()
         ids = []
         new_objects = new_bytes = 0
         for bucket in buckets:
-            if not bucket:
-                ids.append("")
-                continue
             object_id = content_id(bucket)
             ids.append(object_id)
-            path = self.root / object_path(object_id)
+            path = self.root / object_path(dict_id, object_id)
             if not path.exists():
-                data = zstd.compress(bucket, level=OBJECT_LEVEL)
+                data = zstd.compress(bucket, level=OBJECT_LEVEL, zstd_dict=zdict)
                 write_atomic(path, data)
                 new_objects += 1
                 new_bytes += len(data)
@@ -108,42 +224,57 @@ class Store:
             tar_size=split.tar_size,
             gzip_level=GZIP_LEVEL,
             owner=split.owner.hex(),
-            bucket_count=bucket_count,
+            cut_below=chunking.cut_below,
+            families=chunking.families,
+            hot=self.state["hot"],
+            zstd_dict=dict_id,
             objects=ids,
         )
         manifest_id, data = manifest.compressed()
         write_atomic(self.root / manifest_path(manifest_id), data)
-        self.repo_state(repo)["history"].append(manifest_id)
+        rs["manifests"] = (rs["manifests"] + [manifest_id])[-MANIFEST_HISTORY:]
         state.manifest = manifest_id
         self.index.repos[repo] = state
         log(
-            f"{repo}: published {digest[:12]} ({len(split.packages)} packages), "
+            f"{repo}: published {digest[:12]} ({len(split.packages)} packages, {len(ids)} buckets), "
             f"{new_objects} new objects ({new_bytes / 1024:.1f} KiB), manifest {len(data) / 1024:.1f} KiB"
         )
         return state
 
-    def gc(self, keep: int) -> None:
-        """Keep the last `keep` manifests per repo and the objects they use."""
-        live_manifests = set()
-        live_objects = set()
+    def republish(self) -> None:
+        """Publish the current databases again, e.g. after retraining."""
         for repo, rs in self.state["repos"].items():
-            rs["history"] = rs["history"][-keep:]
-            for manifest_id in rs["history"]:
+            path = self.local_db(repo)
+            if path.exists():
+                self.publish(repo, path.read_bytes(), rs["last_modified"], force=True)
+
+    def gc(self, keep: int) -> None:
+        """Keep the last `keep` manifests per repo and what they reference."""
+        live: set[Path] = set()
+        for rs in self.state["repos"].values():
+            for manifest_id in rs["manifests"][-keep:]:
                 path = self.root / manifest_path(manifest_id)
                 if not path.exists():
                     continue
-                live_manifests.add(path.name)
-                manifest = Manifest.from_compressed(manifest_id, path.read_bytes())
-                live_objects.update(f"{i}.zst" for i in manifest.objects if i)
+                live.add(path)
+                m = Manifest.from_compressed(manifest_id, path.read_bytes())
+                live.add(self.root / dict_path(m.zstd_dict))
+                if m.hot:
+                    live.add(self.root / hot_path(m.hot))
+                live.update(self.root / object_path(m.zstd_dict, i) for i in m.objects)
+        for name in ("dict", "hot"):
+            current = self.state[name]
+            if current:
+                live.add(self.root / (dict_path(current) if name == "dict" else hot_path(current)))
         removed = 0
-        for path in (self.root / "manifests").glob("*.json.zst"):
-            if path.name not in live_manifests:
-                path.unlink()
-                removed += 1
-        for path in (self.root / "objects").glob("*/*.zst"):
-            if path.name not in live_objects:
-                path.unlink()
-                removed += 1
+        for pattern in ("manifests/*", "dicts/*", "hot/*", "objects/*/*/*"):
+            for path in self.root.glob(pattern):
+                if path not in live:
+                    path.unlink()
+                    removed += 1
+        for d in sorted(self.root.glob("objects/**/"), reverse=True):
+            if d != self.root / "objects" and not any(d.iterdir()):
+                d.rmdir()
         log(f"gc: removed {removed} files")
 
 
@@ -165,16 +296,20 @@ def fetch_db(url: str, last_modified: int | None) -> tuple[bytes, int | None] | 
 
 def cmd_update(args) -> int:
     store = Store(args.out)
+    fetched = {}
     for repo in args.repos:
         url = args.mirror.replace("$repo", repo).replace("$arch", ARCH) + f"/{repo}.db"
         rs = store.repo_state(repo)
         result = fetch_db(url, rs["last_modified"] if repo in store.index.repos else None)
         if result is None:
             log(f"{repo}: not modified")
-            continue
-        raw, last_modified = result
-        store.publish(repo, raw, last_modified, args.buckets)
-        rs["last_modified"] = last_modified
+        else:
+            fetched[repo] = result
+    for repo, (raw, _) in fetched.items():
+        write_atomic(store.local_db(repo), raw)  # so a first dictionary is trained on all repos
+    for repo, (raw, last_modified) in fetched.items():
+        store.publish(repo, raw, last_modified)
+        store.repo_state(repo)["last_modified"] = last_modified
     store.save()
     if args.keep:
         store.gc(args.keep)
@@ -184,10 +319,41 @@ def cmd_update(args) -> int:
 
 def cmd_import(args) -> int:
     store = Store(args.out)
-    raw = args.file.read_bytes()
-    mtime = args.mtime if args.mtime is not None else int(args.file.stat().st_mtime)
-    store.publish(args.repo, raw, mtime, args.buckets)
-    store.repo_state(args.repo)["last_modified"] = mtime
+    if store.state["dict"] is None:
+        for path in args.files:  # so a first dictionary is trained on all repos
+            store.repo_state(path.name.removesuffix(".db"))
+            write_atomic(store.local_db(path.name.removesuffix(".db")), path.read_bytes())
+    for path in args.files:
+        repo = path.name.removesuffix(".db")
+        mtime = args.mtime if args.mtime is not None else int(path.stat().st_mtime)
+        store.publish(repo, path.read_bytes(), mtime)
+        store.repo_state(repo)["last_modified"] = mtime
+    store.save()
+    return 0
+
+
+def cmd_config(args) -> int:
+    store = Store(args.out)
+    settings = store.state["settings"]
+    for item in args.set or []:
+        key, _, value = item.partition("=")
+        if key not in DEFAULT_SETTINGS:
+            raise SystemExit(f"error: unknown setting {key!r} (known: {', '.join(DEFAULT_SETTINGS)})")
+        settings[key] = type(DEFAULT_SETTINGS[key])(json.loads(value))
+    for key, value in settings.items():
+        print(f"{key} = {json.dumps(value)}")
+    if args.set:
+        store.save()
+    return 0
+
+
+def cmd_train(args) -> int:
+    store = Store(args.out)
+    if args.dict:
+        store.train_dict()
+    if args.hot:
+        store.train_hot()
+    store.republish()
     store.save()
     return 0
 
@@ -208,26 +374,32 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out", type=Path, help="output directory (served as static files)")
     p.add_argument("--mirror", default=DEFAULT_MIRROR, help="mirror URL with $repo and $arch (default: %(default)s)")
     p.add_argument("--repos", default=",".join(DEFAULT_REPOS), type=lambda s: s.split(","))
-    p.add_argument("--buckets", type=int, default=DEFAULT_BUCKETS)
     p.add_argument("--keep", type=int, default=0, help="after updating, garbage-collect all but the last N manifests per repo")
     p.set_defaults(func=cmd_update)
 
-    p = sub.add_parser("import", help="publish a local database file")
+    p = sub.add_parser("import", help="publish local database files (REPO.db), oldest first")
     p.add_argument("out", type=Path)
-    p.add_argument("repo")
-    p.add_argument("file", type=Path)
-    p.add_argument("--mtime", type=int, help="Last-Modified of the official file (default: the file's mtime)")
-    p.add_argument("--buckets", type=int, default=DEFAULT_BUCKETS)
+    p.add_argument("files", type=Path, nargs="+")
+    p.add_argument("--mtime", type=int, help="Last-Modified of the official files (default: each file's mtime)")
     p.set_defaults(func=cmd_import)
 
-    p = sub.add_parser("gc", help="remove manifests and objects no longer needed")
+    p = sub.add_parser("config", help="show or change layout settings (applied on the next publish or train)")
+    p.add_argument("out", type=Path)
+    p.add_argument("--set", action="append", metavar="KEY=VALUE")
+    p.set_defaults(func=cmd_config)
+
+    p = sub.add_parser("train", help="retrain the dictionary and/or hot list and republish")
+    p.add_argument("out", type=Path)
+    p.add_argument("--dict", action="store_true", help="train a new zstd dictionary")
+    p.add_argument("--hot", action="store_true", help="recompute the hot list from the change history")
+    p.set_defaults(func=cmd_train)
+
+    p = sub.add_parser("gc", help="remove files no longer referenced by recent manifests")
     p.add_argument("out", type=Path)
     p.add_argument("--keep", type=int, default=4)
     p.set_defaults(func=cmd_gc)
 
     args = parser.parse_args(argv)
-    if getattr(args, "buckets", 1) < 1:
-        parser.error("--buckets must be positive")
     return args.func(args)
 
 

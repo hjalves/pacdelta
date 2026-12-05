@@ -2,13 +2,15 @@
 
 Server layout (all paths relative to the base URL):
 
-    index.json                   small, changes on every update; clients poll it
-    manifests/<id>.json.zst      one per database snapshot, immutable
-    objects/<id[:2]>/<id>.zst    zstd-compressed buckets, immutable
-    dicts/<id>.zdict             zstd dictionaries, immutable
+    index.json                          small, changes on every update; clients poll it
+    manifests/<id>.json.zst             one per database snapshot
+    objects/<dict>/<id[:2]>/<id>.zst    buckets, compressed with dictionary <dict>
+    dicts/<id>.zdict                    zstd dictionaries
+    hot/<id>.zst                        lists of frequently updated pkgbases
 
-IDs are truncated SHA-256 hashes of the *uncompressed* content, so a client
-can tell which buckets it already has by splitting its local database.
+Everything but index.json is immutable. IDs are truncated SHA-256 hashes of
+the *uncompressed* content, so a client can tell which buckets it already has
+by splitting its local database, and a new dictionary doesn't change them.
 """
 
 from __future__ import annotations
@@ -17,9 +19,9 @@ import json
 from dataclasses import asdict, dataclass, field
 from compression import zstd
 
-from .db import content_id
+from .db import ID_LENGTH, Chunking, content_id
 
-FORMAT = 1
+FORMAT = 2
 
 
 class FormatError(ValueError):
@@ -36,10 +38,15 @@ class Manifest:
     tar_size: int
     gzip_level: int
     owner: str  # hex of the raw 80-byte owner fields
-    bucket_count: int
-    objects: list[str]  # one ID per bucket, "" for an empty bucket
-    zstd_dict: str | None = None
+    cut_below: int  # Chunking parameters, see db.Chunking
+    families: bool
+    hot: str | None  # ID of the hot list, if any
+    zstd_dict: str  # ID of the dictionary the objects are compressed with
+    objects: list[str]  # bucket IDs, in chunk order
     format: int = FORMAT
+
+    def chunking(self, hot: frozenset[bytes] = frozenset()) -> Chunking:
+        return Chunking(self.cut_below, self.families, hot)
 
     def to_bytes(self) -> bytes:
         return json.dumps(asdict(self), separators=(",", ":")).encode()
@@ -63,10 +70,14 @@ class Manifest:
             m = cls(**obj)
         except TypeError as e:
             raise FormatError(f"invalid manifest: {e}") from e
-        if len(m.objects) != m.bucket_count or not 1 <= m.gzip_level <= 9:
+        ids = [m.zstd_dict, *m.objects] + ([m.hot] if m.hot else [])
+        if not 1 <= m.gzip_level <= 9 or not all(_valid_id(i) for i in ids):
             raise FormatError("invalid manifest")
-        if len(bytes.fromhex(m.owner)) != 80:
-            raise FormatError("invalid owner in manifest")
+        try:
+            if len(bytes.fromhex(m.owner)) != 80:
+                raise ValueError
+        except ValueError:
+            raise FormatError("invalid owner in manifest") from None
         return m
 
 
@@ -102,8 +113,27 @@ class Index:
             raise FormatError(f"invalid index: {e}") from e
 
 
-def object_path(object_id: str) -> str:
-    return f"objects/{object_id[:2]}/{object_id}.zst"
+def _valid_id(value: object) -> bool:
+    return isinstance(value, str) and len(value) == ID_LENGTH and all(c in "0123456789abcdef" for c in value)
+
+
+def encode_hot(bases: frozenset[bytes]) -> tuple[str, bytes]:
+    raw = b"\n".join(sorted(bases))
+    return content_id(raw), zstd.compress(raw, level=19)
+
+
+def decode_hot(expected_id: str, data: bytes) -> frozenset[bytes]:
+    try:
+        raw = zstd.decompress(data)
+    except zstd.ZstdError as e:
+        raise FormatError(f"corrupt hot list: {e}") from e
+    if content_id(raw) != expected_id:
+        raise FormatError("hot list checksum mismatch")
+    return frozenset(raw.split(b"\n")) if raw else frozenset()
+
+
+def object_path(dict_id: str, object_id: str) -> str:
+    return f"objects/{dict_id}/{object_id[:2]}/{object_id}.zst"
 
 
 def manifest_path(manifest_id: str) -> str:
@@ -112,3 +142,7 @@ def manifest_path(manifest_id: str) -> str:
 
 def dict_path(dict_id: str) -> str:
     return f"dicts/{dict_id}.zdict"
+
+
+def hot_path(hot_id: str) -> str:
+    return f"hot/{hot_id}.zst"

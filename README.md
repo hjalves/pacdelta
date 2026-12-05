@@ -1,59 +1,114 @@
 # pacdelta
 
 Fast, byte-exact updates of pacman sync databases (`core.db`, `extra.db`,
-`multilib.db`) over slow links. Only the official x86_64 Arch Linux
-repositories are supported.
+`multilib.db`) over slow links, using only static file hosting. Only the
+official x86_64 Arch Linux repositories are supported.
 
 - **`pacdelta-server`** fetches the official databases, splits them into
   content-addressed buckets and publishes them as static files.
 - **`pacdelta-client`** downloads only the buckets it doesn't already have
-  (it derives the ones it has from its current local databases), rebuilds the
-  database and verifies it is byte-for-byte identical to the official file
-  (SHA-256) before installing it. If anything doesn't match, it falls back to
-  downloading the full database from a regular mirror.
+  (it works out which ones it has by splitting its current local databases),
+  rebuilds the database and checks that it is byte-for-byte identical to the
+  official file (SHA-256) before installing it. If anything doesn't match, it
+  downloads the full database from a regular mirror instead.
+
+Checking for updates downloads only `index.json`, a few hundred bytes.
 
 ## How it works
 
+### Reproducing the official file
+
 An official database is a gzip-compressed ustar archive with one
 `<pkg>-<ver>-<rel>/` directory and one `desc` file per package, sorted
-bytewise. All entries carry the owner of the developer who last ran the repo
-update, so the owner fields are cleared in buckets and restored by the client.
-Packages are assigned to buckets by a hash of their package name, so an update
-of a package only changes its own bucket.
+bytewise, padded to a 10240-byte record. All entries carry the owner of the
+developer who last ran the repo update; that changes between updates, so the
+owner fields are cleared in buckets and restored by the client.
 
 The archive is rebuilt in memory and recompressed with GNU `gzip -6 -n`, which
 reproduces the official files exactly (Python's zlib does not). The server
-verifies this for every snapshot before publishing it; a snapshot that cannot
-be reproduced is published without a manifest, and clients use the mirror.
+checks this for every snapshot before publishing it. A snapshot that can't be
+reproduced is published without a manifest, and clients use the mirror.
 
-Published layout:
+### Bucket layout
 
-    index.json                   small; what clients poll
-    manifests/<id>.json.zst      per database snapshot
-    objects/<id[:2]>/<id>.zst    zstd-compressed buckets
+Daily, a few hundred of the ~15,000 packages in `extra` change. What a client
+downloads is the total size of the buckets containing them, so the layout
+decides the cost. Packages are grouped so that things that change together
+share a bucket and stable packages don't share one with busy ones:
 
-IDs are truncated SHA-256 hashes of the uncompressed content.
+1. **By pkgbase.** Split packages from one PKGBUILD always change together
+   (`firefox-i18n` has 103).
+2. **Sorted by name, cut into chunks.** Related packages sit next to each
+   other alphabetically (`python-*`, `haskell-*`, `perl-*`, `kf6-*`, ...) and
+   tend to be rebuilt together. Cut points are content-defined (after a base
+   whose hash is below a threshold, ~2 bases per chunk on average), so adding
+   or removing a package only changes its own chunk.
+3. **Cut where the name family changes** (the prefix before the first `-`),
+   so a `python-*` rebuild doesn't drag in the neighbouring `pyside*`.
+4. **Hot list.** pkgbases that changed on at least 2 different days in the
+   last 4 weeks get a chunk of their own. The server learns the list from its
+   own update history; it is published as a small file that clients cache.
+
+The client needs nothing but the chunking parameters (in the manifest) and
+the hot list to split its local database the same way.
+
+Buckets are compressed with a zstd dictionary trained on `desc` files, which
+the client downloads once and caches.
+
+### Published layout
+
+    index.json                          small; what clients poll
+    manifests/<id>.json.zst             per database snapshot
+    objects/<dict>/<id[:2]>/<id>.zst    buckets, compressed with dictionary <dict>
+    dicts/<id>.zdict                    zstd dictionaries
+    hot/<id>.zst                        hot lists
+
+Everything except `index.json` is immutable. IDs are truncated SHA-256 hashes
+of the uncompressed content.
 
 ## Usage
 
 Requires Python 3.14 (for `compression.zstd`), GNU gzip and curl.
 
-Server (run periodically, serve `OUT` with any static web server, ideally with
-HTTP/2):
+### Server
 
-    pacdelta-server update OUT --keep 8
+Run periodically (e.g. every 10 minutes) and serve `OUT` with any static web
+server, ideally with HTTP/2, so the client's parallel requests share one
+connection:
 
-Client:
+    pacdelta-server update OUT --keep 50
+
+The first run trains the dictionary. Once there are a few weeks of history,
+retrain the hot list now and then (e.g. weekly); this republishes the current
+databases with the new layout:
+
+    pacdelta-server train OUT --hot
+
+`pacdelta-server config OUT` shows the layout settings; change them with
+`--set key=value`. `pacdelta-server import OUT core.db extra.db ...` publishes
+local files instead of fetching from a mirror.
+
+### Client
 
     sudo pacdelta-client sync --server https://example.org/pacdelta
     sudo pacman -Su
 
-`pacdelta-client check` only fetches `index.json` and reports which databases
-are outdated.
+`pacdelta-client check --server ...` only fetches `index.json` and reports
+which databases are outdated (exit status 0 if any are).
 
-## Tests
+The client takes pacman's database lock while it replaces the databases, and
+sets their modification time to the official Last-Modified, so a later
+`pacman -Sy` against a normal mirror doesn't download them again.
+
+## Development
 
     PYTHONPATH=src python3 -m unittest discover -v -s tests
 
-`tools/measure.py` estimates the transfer cost over a series of database
-snapshots (e.g. from https://archive.archlinux.org/repos/).
+Tools for tuning, using database snapshots from
+https://archive.archlinux.org/repos/ (one directory per day with `core.db`,
+`extra.db` and `multilib.db`):
+
+- `tools/layout_research.py` compares bucket layout strategies on history
+  (learn on older days, score on the last 14).
+- `tools/replay.py` replays history through the real server and client and
+  reports what a daily client actually downloads.

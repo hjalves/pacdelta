@@ -25,9 +25,19 @@ from .db import (
     sha256,
     split_tar,
 )
-from .manifest import FormatError, Index, Manifest, manifest_path, object_path
+from .manifest import (
+    FormatError,
+    Index,
+    Manifest,
+    decode_hot,
+    dict_path,
+    hot_path,
+    manifest_path,
+    object_path,
+)
 
 DEFAULT_DBPATH = Path("/var/lib/pacman/sync")
+DEFAULT_CACHE = Path("/var/cache/pacdelta")
 MIRRORLIST = Path("/etc/pacman.d/mirrorlist")
 ARCH = "x86_64"
 USER_AGENT = f"pacdelta-client/{__version__}"
@@ -135,11 +145,12 @@ class Result:
 
 
 class Client:
-    def __init__(self, server: str, dbpath: Path, mirror: str | None):
+    def __init__(self, server: str, dbpath: Path, mirror: str | None, cache: Path = DEFAULT_CACHE):
         self.server = server.rstrip("/")
         self.dbpath = dbpath
         self.mirror = mirror
-        self._local_buckets: dict[int, dict[str, bytes]] = {}
+        self.cache = cache
+        self._local_buckets: dict[tuple, dict[str, bytes]] = {}
 
     def url(self, path: str) -> str:
         return f"{self.server}/{path}"
@@ -157,40 +168,81 @@ class Client:
         except FileNotFoundError:
             return None
 
-    def local_buckets(self, bucket_count: int) -> dict[str, bytes]:
+    def cached(self, path: str) -> tuple[bytes, int]:
+        """Fetch an immutable file through the local cache. Returns (data, bytes downloaded)."""
+        local = self.cache / path
+        if local.exists():
+            try:
+                os.utime(local)  # mark as recently used, see prune_cache
+            except OSError:
+                pass
+            return local.read_bytes(), 0
+        data = fetch(self.url(path))
+        try:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            tmp = local.with_name(f".{local.name}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, local)
+        except OSError as e:
+            log(f"warning: cannot write cache {local}: {e}")
+        return data, len(data)
+
+    def prune_cache(self, keep: int = 3) -> None:
+        """Remove all but the `keep` most recently used dictionaries and hot lists."""
+        for sub in ("dicts", "hot"):
+            files = sorted((self.cache / sub).glob("[!.]*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for path in files[keep:]:
+                path.unlink(missing_ok=True)
+
+    def local_buckets(self, manifest: Manifest, hot: frozenset[bytes]) -> dict[str, bytes]:
         """Buckets we already have, taken from every local sync database."""
-        if bucket_count not in self._local_buckets:
+        key = (manifest.cut_below, manifest.families, manifest.hot)
+        if key not in self._local_buckets:
+            chunking = manifest.chunking(hot)
             found: dict[str, bytes] = {}
             for path in sorted(self.dbpath.glob("*.db")):
                 try:
                     split = split_tar(gzip_decompress(path.read_bytes()))
                 except (UnsupportedDatabase, OSError, EOFError):
                     continue
-                for bucket in make_buckets(split.packages, bucket_count):
-                    if bucket:
-                        found[content_id(bucket)] = bucket
-            self._local_buckets[bucket_count] = found
-        return self._local_buckets[bucket_count]
+                for bucket in make_buckets(split.packages, chunking):
+                    found[content_id(bucket)] = bucket
+            self._local_buckets[key] = found
+        return self._local_buckets[key]
 
     def build(self, manifest_id: str) -> tuple[bytes, Manifest, int, int]:
         """Rebuild a database from its manifest. Returns (db, manifest, bytes, requests)."""
         data = fetch(self.url(manifest_path(manifest_id)))
         manifest = Manifest.from_compressed(manifest_id, data)
         downloaded, requests = len(data), 1
-        if manifest.zstd_dict is not None:
-            raise FormatError("zstd dictionaries are not supported by this client")
 
-        have = self.local_buckets(manifest.bucket_count)
-        missing = sorted({i for i in manifest.objects if i and i not in have})
+        raw_dict, n = self.cached(dict_path(manifest.zstd_dict))
+        downloaded, requests = downloaded + n, requests + (n > 0)
+        if content_id(raw_dict) != manifest.zstd_dict:
+            (self.cache / dict_path(manifest.zstd_dict)).unlink(missing_ok=True)
+            raise FormatError("dictionary checksum mismatch")
+        zdict = zstd.ZstdDict(raw_dict)
+        hot: frozenset[bytes] = frozenset()
+        if manifest.hot:
+            raw_hot, n = self.cached(hot_path(manifest.hot))
+            downloaded, requests = downloaded + n, requests + (n > 0)
+            try:
+                hot = decode_hot(manifest.hot, raw_hot)
+            except FormatError:
+                (self.cache / hot_path(manifest.hot)).unlink(missing_ok=True)
+                raise
+
+        have = self.local_buckets(manifest, hot)
+        missing = sorted({i for i in manifest.objects if i not in have})
         buckets = dict(have)
         with tempfile.TemporaryDirectory(prefix="pacdelta-") as tmp:
-            files = [(self.url(object_path(i)), Path(tmp) / f"{i}.zst") for i in missing]
+            files = [(self.url(object_path(manifest.zstd_dict, i)), Path(tmp) / f"{i}.zst") for i in missing]
             fetch_many(files)
             for object_id, (_, path) in zip(missing, files):
                 compressed = path.read_bytes()
                 downloaded += len(compressed)
                 try:
-                    bucket = zstd.decompress(compressed)
+                    bucket = zstd.decompress(compressed, zstd_dict=zdict)
                 except zstd.ZstdError as e:
                     raise FormatError(f"object {object_id} is corrupt: {e}") from e
                 if content_id(bucket) != object_id:
@@ -198,9 +250,7 @@ class Client:
                 buckets[object_id] = bucket
         requests += len(missing)
 
-        tar = assemble_tar(
-            (buckets[i] for i in manifest.objects if i), bytes.fromhex(manifest.owner), manifest.tar_size
-        )
+        tar = assemble_tar((buckets[i] for i in manifest.objects), bytes.fromhex(manifest.owner), manifest.tar_size)
         db = gzip_compress(tar, manifest.gzip_level)
         if len(db) != manifest.size or sha256(db) != manifest.sha256:
             raise UnsupportedDatabase("rebuilt database does not match the official checksum")
@@ -249,7 +299,7 @@ def select_repos(index: Index, dbpath: Path, requested: list[str] | None) -> lis
 
 def cmd_sync(args) -> int:
     start = time.monotonic()
-    client = Client(args.server, args.dbpath, args.mirror or first_mirror())
+    client = Client(args.server, args.dbpath, args.mirror or first_mirror(), args.cache)
     index, index_size = client.fetch_index()
     repos = select_repos(index, args.dbpath, args.repo)
     total, requests = index_size, 1
@@ -263,6 +313,7 @@ def cmd_sync(args) -> int:
             else:
                 via = "delta" if r.status == "delta" else "mirror"
                 print(f" {repo}: {human(r.downloaded)} via {via} ({r.requests} requests), db {human(r.size)}")
+    client.prune_cache()
     log(f"total {human(total)} in {requests} requests, {time.monotonic() - start:.1f}s")
     return 0
 
@@ -291,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--repo", action="append", help="repository to update (repeatable; default: all present locally)")
         if name == "sync":
             p.add_argument("--mirror", help="fallback mirror URL with $repo/$arch (default: first Server in the mirrorlist)")
+            p.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="cache for dictionaries (default: %(default)s)")
         p.set_defaults(func=func)
     args = parser.parse_args(argv)
     try:
