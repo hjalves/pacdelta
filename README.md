@@ -147,7 +147,9 @@ you. `pacdelta-server raw OUT` lists those versions and exits with status 3
 while there are any (`--all` also lists empty databases).
 
 `pacdelta-server config OUT` shows the layout settings; change them with
-`--set key=value`. `pacdelta-server import OUT core.db extra.db ...` publishes
+`--set key=value`. A Caddy site for serving the store (caching headers,
+access log, keeping crawlers out) is in `packaging/caddy/Caddyfile.example`.
+`pacdelta-server import OUT core.db extra.db ...` publishes
 local files instead of fetching from a mirror.
 
 ### Client
