@@ -167,6 +167,30 @@ The client takes pacman's database lock while it replaces the databases, and
 sets their modification time to the official Last-Modified, so a later
 `pacman -Sy` against a normal mirror doesn't download them again.
 
+#### Following your mirror
+
+The server follows a fast mirror, so it often has a newer database than the
+mirror pacman downloads packages from. Installing that newer database would
+make `pacman -Su` ask the mirror for packages it doesn't have yet (404). So
+the client updates each database to the version on your mirror, not to the
+server's latest:
+
+- It asks your mirror for the database's Last-Modified (one HEAD request; the
+  first server that answers, in pacman's order: `pacman-conf --repo REPO
+  Server`, or `--mirror URL` with `$repo`/`$arch`). All Arch mirrors serve the
+  official Last-Modified, which the server records for every version.
+- If your database is at least as new, nothing happens (like pacman's
+  If-Modified-Since): "up to date (the server is ahead of your mirror)".
+- Otherwise it updates to the version the server recorded with that time:
+  with a patch if that is the server's latest, from buckets if it is an older
+  one. If the server never saw that version (the mirror is ahead of it, or it
+  changed twice between two of the server's checks), the client downloads the
+  database from the mirror.
+- If no mirror answers, the database is left as is and the exit status is 1.
+
+`--latest` restores the old behaviour: always the server's latest version.
+`pacdelta check` applies the same rule.
+
 Run as root, the client caches the dictionary and hot list in
 `/var/cache/pacdelta`; as a normal user, in `~/.cache/pacdelta`. It also
 reuses other copies of the databases it finds: checkupdates' temporary
@@ -177,8 +201,8 @@ a starting point for patches and buckets; the result is always verified.
 
 ### Old versions
 
-The server keeps the versions it published (the public server: the last 365
-days; since 2026-11-05 for `core`, `extra` and `multilib`, since 2026-11-07
+The server keeps the versions it published (the public server: the last ten
+years; since 2026-11-05 for `core`, `extra` and `multilib`, since 2026-11-07
 for the others, until those are a year old):
 
     pacdelta history extra --since 2026-11-30 --until 2026-12-01

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import email.utils
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from compression import zstd
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from . import __version__
 from .db import (
@@ -173,19 +176,48 @@ def fetch_to_file(url: str, path: Path) -> None:
     _curl(["--remote-time", "--output", str(path), url])
 
 
+def last_modified(url: str) -> int:
+    """The modification time of a file on a mirror (Last-Modified, or the mtime of a file:// URL)."""
+    parts = urlsplit(url)
+    if parts.scheme == "file":
+        try:
+            return int(os.stat(unquote(parts.path)).st_mtime)
+        except OSError as e:
+            raise FetchError(f"{url}: {e.strerror}") from None
+    result = _run_curl(["--head", "--output", os.devnull, "--write-out", "%header{last-modified}", url])
+    text = result.stdout.decode(errors="replace").strip()
+    try:
+        return int(email.utils.parsedate_to_datetime(text).timestamp())
+    except TypeError, ValueError:
+        raise FetchError(f"{url}: no valid Last-Modified header ({text!r})") from None
+
+
 # --- helpers -----------------------------------------------------------------
 
 
-def first_mirror(mirrorlist: Path = MIRRORLIST) -> str | None:
+def mirrorlist_servers(mirrorlist: Path | None = None) -> list[str]:
+    """The Server lines of the mirrorlist, in order (URLs with $repo and $arch)."""
     try:
-        text = mirrorlist.read_text()
+        text = (mirrorlist or MIRRORLIST).read_text()
     except OSError:
-        return None
-    for line in text.splitlines():
-        m = re.match(r"\s*Server\s*=\s*(\S+)", line)
-        if m:
-            return m.group(1)
-    return None
+        return []
+    return [m.group(1) for line in text.splitlines() if (m := re.match(r"\s*Server\s*=\s*(\S+)", line))]
+
+
+def repo_servers(repo: str) -> list[str]:
+    """The servers pacman uses for a repository, in order.
+
+    pacman-conf knows about per-repository Server lines and Include files; the
+    mirrorlist is only read directly when pacman-conf is not available.
+    """
+    if not shutil.which("pacman-conf"):
+        return mirrorlist_servers()
+    result = subprocess.run(["pacman-conf", "--repo", repo, "Server"], check=False, capture_output=True, text=True)
+    return result.stdout.split() if result.returncode == 0 else []
+
+
+def mirror_db_url(mirror: str, repo: str) -> str:
+    return mirror.replace("$repo", repo).replace("$arch", ARCH).rstrip("/") + f"/{repo}.db"
 
 
 @contextmanager
@@ -232,10 +264,21 @@ def write_db(path: Path, data: bytes, mtime: int | None) -> None:
 @dataclass
 class Result:
     repo: str
-    status: str  # "current", "seeded", "patch", "delta", "mirror"
+    status: str  # "current", "seeded", "patch", "delta", "mirror", "unreachable"
     downloaded: int = 0
     requests: int = 0
     size: int = 0
+    note: str = ""
+
+
+@dataclass
+class Target:
+    """The version of a repository database to update to."""
+
+    sha256: str
+    manifest: str | None
+    time: int | None = None  # None: the server's current version, whose time comes with it
+    latest: bool = True  # the server's current version (patches only lead there)
 
 
 class Client:
@@ -243,13 +286,21 @@ class Client:
         self,
         server: str,
         dbpath: Path,
-        mirror: str | None,
+        mirror: str | list[str] | None,
         cache: Path | None = None,
         seeds: list[Path] | None = None,
+        match_mirror: bool = False,
     ):
+        """`mirror`: mirror URL(s) with $repo/$arch; None: pacman's servers for each repository.
+
+        With `match_mirror`, a database is updated to the version the (first
+        reachable) mirror has, not to the server's latest: pacman downloads
+        packages from that mirror, which may not have the newest ones yet.
+        """
         self.server = server.rstrip("/")
         self.dbpath = dbpath
-        self.mirror = mirror
+        self.mirror = [mirror] if isinstance(mirror, str) else mirror
+        self.match_mirror = match_mirror
         self.cache = cache if cache is not None else default_cache()
         # Other sync database directories to reuse, never written to.
         self.seeds = [p for p in (seeds or []) if p.resolve() != dbpath.resolve()]
@@ -395,46 +446,102 @@ class Client:
             raise UnsupportedDatabase("rebuilt database does not match the official checksum")
         return db, manifest, downloaded, requests
 
+    def mirrors(self, repo: str) -> list[str]:
+        return self.mirror if self.mirror is not None else repo_servers(repo)
+
     def from_mirror(self, repo: str) -> Result:
-        if not self.mirror:
+        mirrors = self.mirrors(repo)
+        if not mirrors:
             raise SystemExit(f"error: {repo}: cannot build delta and no mirror configured (use --mirror)")
-        url = self.mirror.replace("$repo", repo).replace("$arch", ARCH).rstrip("/") + f"/{repo}.db"
         path = self.dbpath / f"{repo}.db"
         tmp = path.with_name(f".{path.name}.pacdelta")
-        fetch_to_file(url, tmp)
+        for i, mirror in enumerate(mirrors):  # like pacman: the next server if one fails
+            try:
+                fetch_to_file(mirror_db_url(mirror, repo), tmp)
+                break
+            except FetchError:
+                if i == len(mirrors) - 1:
+                    raise
         os.chmod(tmp, 0o644)
         size = tmp.stat().st_size
         os.replace(tmp, path)
         return Result(repo, "mirror", size, 1, size)
 
+    def mirror_time(self, repo: str) -> int | None:
+        """When the database on the first mirror that answers was published; None if none answers."""
+        for mirror in self.mirrors(repo):
+            try:
+                return last_modified(mirror_db_url(mirror, repo))
+            except FetchError as e:
+                log(f"warning: {repo}: {str(e).splitlines()[-1]}")
+        return None
+
+    def local_mtime(self, repo: str) -> int | None:
+        try:
+            return int((self.dbpath / f"{repo}.db").stat().st_mtime)
+        except FileNotFoundError:
+            return None
+
+    def published_at(self, repo: str, when: int) -> Version | None:
+        """The version the server saw published upstream at exactly `when`, if any."""
+        month = time.strftime("%Y-%m", time.gmtime(when))
+        try:
+            versions = HistoryMonth.from_compressed(fetch(self.url(history_month_path(repo, month)))).versions
+        except FetchError:
+            return None  # no history that month (or an old server)
+        return next((v for v in versions if v.time == when), None)
+
     def sync_repo(self, repo: str, index: Index) -> Result:
         state = index.repos[repo]
         if self.local_sha256(repo) == state.sha256:
             return Result(repo, "current", size=state.size)
+        target = Target(state.sha256, state.manifest)
+        if self.match_mirror and self.mirrors(repo):
+            when = self.mirror_time(repo)
+            if when is None:
+                return Result(repo, "unreachable", note="no mirror answered; database left as is")
+            local = self.local_mtime(repo)
+            if local is not None and local >= when:
+                # pacman would not download it either (If-Modified-Since).
+                return Result(repo, "current", note="the server is ahead of your mirror")
+            version = self.published_at(repo, when)
+            if version is None:
+                # The mirror has a version the server didn't see (yet): take it from there.
+                return self.from_mirror(repo)
+            if version.sha256 != state.sha256:
+                target = Target(version.sha256, version.manifest, version.time, latest=False)
+                if self.local_sha256(repo) == target.sha256:
+                    os.utime(self.dbpath / f"{repo}.db", (version.time, version.time))
+                    return Result(repo, "current", size=version.size or 0)
+        return self.update_to(repo, target)
+
+    def update_to(self, repo: str, target: Target) -> Result:
         versions = self.versions(repo)
         for path, data in versions:
-            if path.parent != self.dbpath and sha256(data) == state.sha256:
-                # A seed (e.g. checkupdates' copy) already has the current version.
-                write_db(self.dbpath / f"{repo}.db", data, int(path.stat().st_mtime))
+            if path.parent != self.dbpath and sha256(data) == target.sha256:
+                # A seed (e.g. checkupdates' copy) already has this version.
+                mtime = target.time if target.time is not None else int(path.stat().st_mtime)
+                write_db(self.dbpath / f"{repo}.db", data, mtime)
                 return Result(repo, "seeded", size=len(data))
-        if state.manifest is None or not versions:
+        if target.manifest is None or not versions:
             # Nothing to build on (or the server could not split this snapshot):
             # one request for the full file is cheaper than every bucket.
             return self.from_mirror(repo)
         requests = 0
-        for _, data in versions:
-            patched = self.try_patch(repo, data, state.sha256)
-            if patched is not None:
-                patched.requests += requests
-                return patched
-            requests += 1
+        if target.latest:  # patches only lead to the server's current version
+            for _, data in versions:
+                patched = self.try_patch(repo, data, target.sha256)
+                if patched is not None:
+                    patched.requests += requests
+                    return patched
+                requests += 1
         try:
-            db, manifest, downloaded, requests = self.build(state.manifest)
+            db, manifest, downloaded, n = self.build(target.manifest)
         except (UnsupportedDatabase, FormatError, FetchError) as e:
             log(f"{repo}: delta failed ({e}), falling back to the mirror")
             return self.from_mirror(repo)
         write_db(self.dbpath / f"{repo}.db", db, manifest.last_modified)
-        return Result(repo, "delta", downloaded, requests + len(versions), len(db))  # + missing patches
+        return Result(repo, "delta", downloaded, n + requests, len(db))  # + missing patches
 
 
 def select_repos(index: Index, dbpath: Path, requested: list[str] | None) -> list[str]:
@@ -453,18 +560,23 @@ def cmd_sync(args) -> int:
     start = time.monotonic()
     seeds = args.seed if args.seed is not None else ([] if args.no_seed else default_seeds())
     check_writable(args.dbpath)
-    client = Client(args.server, args.dbpath, args.mirror or first_mirror(), args.cache, seeds)
+    mirror = [args.mirror] if args.mirror else None
+    client = Client(args.server, args.dbpath, mirror, args.cache, seeds, match_mirror=not args.latest)
     index, index_size = client.fetch_index()
     repos = select_repos(index, args.dbpath, args.repo)
     total, requests = index_size, 1
     say = (lambda msg: None) if args.quiet else print
+    unreachable = []
     with pacman_lock(args.dbpath):
         for repo in repos:
             r = client.sync_repo(repo, index)
             total += r.downloaded
             requests += r.requests
-            if r.status == "current":
-                say(f" {repo} is up to date")
+            if r.status == "unreachable":
+                unreachable.append(repo)
+                log(f"error: {repo}: {r.note} (--latest follows the server instead)")
+            elif r.status == "current":
+                say(f" {repo} is up to date" + (f" ({r.note})" if r.note else ""))
             elif r.status == "seeded":
                 say(f" {repo}: copied from checkupdates' database (no download), db {human(r.size)}")
             else:
@@ -473,7 +585,7 @@ def cmd_sync(args) -> int:
     client.prune_cache()
     if not args.quiet:
         log(f"total {human(total)} in {requests} requests, {time.monotonic() - start:.1f}s")
-    return 0
+    return 1 if unreachable else 0
 
 
 # --- history -------------------------------------------------------------------
@@ -569,12 +681,24 @@ def cmd_repos(args) -> int:
 
 
 def cmd_check(args) -> int:
-    client = Client(args.server, args.dbpath, None)
+    mirror = [args.mirror] if args.mirror else None
+    client = Client(args.server, args.dbpath, mirror, match_mirror=not args.latest)
     index, _ = client.fetch_index()
     repos = select_repos(index, args.dbpath, args.repo)
-    outdated = [r for r in repos if client.local_sha256(r) != index.repos[r].sha256]
+    outdated = []
     for repo in repos:
-        print(f" {repo}: {'update available' if repo in outdated else 'up to date'}")
+        message = "up to date"
+        if client.local_sha256(repo) != index.repos[repo].sha256:
+            message = "update available"
+            if client.match_mirror and client.mirrors(repo):
+                when, local = client.mirror_time(repo), client.local_mtime(repo)
+                if when is None:
+                    message = "unknown (no mirror answered)"
+                elif local is not None and local >= when:
+                    message = "up to date (the server is ahead of your mirror)"
+        if message == "update available":
+            outdated.append(repo)
+        print(f" {repo}: {message}")
     return 0 if outdated else 1
 
 
@@ -598,10 +722,16 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument(
             "--repo", action="append", help="repository to update (repeatable; default: all present locally)"
         )
+        p.add_argument(
+            "--mirror",
+            help="the mirror to match and fall back to, a URL with $repo/$arch (default: pacman's servers)",
+        )
+        p.add_argument(
+            "--latest",
+            action="store_true",
+            help="update to the server's latest version even if the mirror doesn't have it yet",
+        )
         if name == "sync":
-            p.add_argument(
-                "--mirror", help="fallback mirror URL with $repo/$arch (default: first Server in the mirrorlist)"
-            )
             p.add_argument(
                 "--cache",
                 type=Path,

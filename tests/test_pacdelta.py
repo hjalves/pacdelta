@@ -111,6 +111,10 @@ class EndToEnd(unittest.TestCase):
         self.mirror_url = (self.tmp / "mirror").as_uri() + "/$repo/os/$arch"
         self.server_url = self.out.as_uri()
         self.cache = self.tmp / "cache"
+        # never this machine's pacman configuration
+        servers = unittest.mock.patch.object(client, "repo_servers", return_value=[])
+        servers.start()
+        self.addCleanup(servers.stop)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -276,8 +280,125 @@ class EndToEnd(unittest.TestCase):
         old_ids = set(self.client().local_buckets(manifest, frozenset()))
         victim = next(i for i in manifest.objects if i not in old_ids)
         (self.out / object_path(manifest.zstd_dict, victim)).write_bytes(b"garbage")
+        os.utime(self.dbpath / "core.db", (1, 1))  # older than the mirror's
         self.assertEqual(self.sync("--mirror", self.mirror_url), 0)
         self.assertEqual(self.local(), NEW.read_bytes())
+
+    # --- matching the user's mirror ---------------------------------------------
+
+    def on_mirror(self, path: Path, mtime: int):
+        shutil.copy(path, self.mirror / "core.db")
+        os.utime(self.mirror / "core.db", (mtime, mtime))
+
+    def mirror_client(self) -> client.Client:
+        return client.Client(self.server_url, self.dbpath, self.mirror_url, self.cache, match_mirror=True)
+
+    def test_stale_mirror_gets_its_own_version(self):
+        mid = self.tmp / "mid.db"  # OLD with another owner: same packages, different bytes
+        mid.write_bytes(reown(OLD.read_bytes(), b"someone".ljust(80, b"\0")))
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(mid, mtime=1_700_000_100)
+        self.publish(NEW, mtime=1_700_000_200)
+        self.on_mirror(mid, 1_700_000_100)  # the server already has NEW, the mirror not yet
+        shutil.copy(OLD, self.dbpath / "core.db")
+        os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
+        c = self.mirror_client()
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "delta")
+        self.assertEqual(self.local(), mid.read_bytes())
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_100)
+        self.assertEqual(c.sync_repo("core", index).status, "current")
+        # the mirror catches up: now a patch to the latest
+        self.on_mirror(NEW, 1_700_000_200)
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "patch")
+        self.assertEqual(self.local(), NEW.read_bytes())
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_200)
+
+    def test_seed_with_the_mirror_version(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        self.on_mirror(OLD, 1_700_000_000)
+        seed = self.seed(OLD, mtime=1_600_000_000)
+        c = client.Client(self.server_url, self.dbpath, self.mirror_url, self.cache, [seed], match_mirror=True)
+        index, _ = c.fetch_index()
+        self.assertEqual(c.sync_repo("core", index).status, "seeded")
+        self.assertEqual(self.local(), OLD.read_bytes())
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_000)
+
+    def test_local_newer_than_mirror_is_kept(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        self.on_mirror(OLD, 1_700_000_000)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        os.utime(self.dbpath / "core.db", (1_700_000_100, 1_700_000_100))  # e.g. from a faster mirror
+        c = self.mirror_client()
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "current")
+        self.assertIn("ahead of your mirror", result.note)
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_100)
+
+    def test_mirror_ahead_of_server_downloads_from_mirror(self):
+        self.publish(OLD, mtime=1_700_000_100)
+        self.on_mirror(NEW, 1_700_000_300)  # the server hasn't seen it yet
+        older = reown(OLD.read_bytes(), b"someone".ljust(80, b"\0"))
+        (self.dbpath / "core.db").write_bytes(older)
+        os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
+        c = self.mirror_client()
+        index, _ = c.fetch_index()
+        self.assertEqual(c.sync_repo("core", index).status, "mirror")
+        self.assertEqual(self.local(), NEW.read_bytes())
+        self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_300)
+
+    def test_unreachable_mirror_leaves_database(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        missing = (self.tmp / "nowhere").as_uri() + "/$repo/os/$arch"
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(self.sync("--mirror", missing), 1)
+        self.assertIn("no mirror answered", err.getvalue())
+        self.assertEqual(self.local(), OLD.read_bytes())
+        # --latest follows the server whatever the mirror has
+        self.assertEqual(self.sync("--mirror", missing, "--latest", "-q"), 0)
+        self.assertEqual(self.local(), NEW.read_bytes())
+
+    def test_next_mirror_when_one_fails(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        self.on_mirror(OLD, 1_700_000_000)
+        missing = (self.tmp / "nowhere").as_uri() + "/$repo/os/$arch"
+        c = client.Client(self.server_url, self.dbpath, [missing, self.mirror_url], self.cache, match_mirror=True)
+        index, _ = c.fetch_index()
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(c.sync_repo("core", index).status, "mirror")  # nothing local to build on
+        self.assertEqual(self.local(), OLD.read_bytes())
+
+    def test_cli_check_follows_the_mirror(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        self.on_mirror(OLD, 1_700_000_000)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
+        check = ["check", "--server", self.server_url, "--dbpath", str(self.dbpath), "--mirror", self.mirror_url]
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(client.main(check), 1)
+            self.assertEqual(client.main([*check, "--latest"]), 0)
+        self.assertIn("ahead of your mirror", out.getvalue())
+        self.on_mirror(NEW, 1_700_000_200)
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(client.main(check), 0)
+
+    def test_mirror_last_modified_over_http(self):
+        result = subprocess.CompletedProcess([], 0, b"Wed, 09 Dec 2026 13:20:05 GMT", b"")
+        with unittest.mock.patch.object(client, "_run_curl", return_value=result) as curl:
+            self.assertEqual(client.last_modified("https://example.org/core.db"), 1_796_822_405)
+        self.assertIn("--head", curl.call_args.args[0])
+        empty = subprocess.CompletedProcess([], 0, b"", b"")
+        with unittest.mock.patch.object(client, "_run_curl", return_value=empty), self.assertRaises(client.FetchError):
+            client.last_modified("https://example.org/core.db")
 
     def test_unreproducible_snapshot_is_published_without_delta(self):
         weird = self.tmp / "weird.db"
@@ -523,7 +644,8 @@ class CheckupdatesScript(unittest.TestCase):
             "pacman-conf",
             f"""
             if [[ $1 == DBPath ]]; then echo {self.system}/
-            elif [[ $1 == --repo-list ]]; then printf '%s\\n' $REPOS; fi""",
+            elif [[ $1 == --repo-list ]]; then printf '%s\\n' $REPOS
+            elif [[ $1 == --repo && $3 == Server && -n $MIRROR ]]; then echo "$MIRROR/$2"; fi""",
         )
         self.tool("checkupdates", f'echo "checkupdates $*" >> {self.calls}')
         self.tool(
@@ -585,6 +707,20 @@ class CheckupdatesScript(unittest.TestCase):
         self.assertEqual(calls[-1], "checkupdates ")  # sync fails (unknown repo): plain checkupdates
         self.assertIn("server does not publish: core-testing", self.stderr)
         self.assertIn("pacdelta failed, falling back to a full sync", self.stderr)
+
+    def test_stale_mirror_holds_the_update_back(self):
+        mirror = self.tmp / "mirror"
+        (mirror / "core").mkdir(parents=True)
+        shutil.copy(OLD, mirror / "core" / "core.db")
+        os.utime(mirror / "core" / "core.db", (1_600_000_000, 1_600_000_000))
+        calls = self.run_script(MIRROR=mirror.as_uri())
+        self.assertEqual(calls[-1], "checkupdates --nosync")
+        self.assertEqual(self.db().read_bytes(), OLD.read_bytes())  # what pacman -Syu would see
+        shutil.copy(NEW, mirror / "core" / "core.db")  # the mirror catches up
+        later = int(time.time()) + 60
+        os.utime(mirror / "core" / "core.db", (later, later))
+        self.run_script(MIRROR=mirror.as_uri())
+        self.assertEqual(self.db().read_bytes(), NEW.read_bytes())
 
     def test_nosync_skips_pacdelta(self):
         self.assertEqual(self.run_script("-cn"), ["checkupdates -cn"])
