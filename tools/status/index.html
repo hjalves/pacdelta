@@ -426,7 +426,7 @@ function render(s) {
     el("p", { class: "sub" }, "Disk use of the store by directory."),
     ...storageSection(s),
     el("h2", {}, "Recent versions"),
-    el("p", { class: "sub" }, "Click a version to see its manifest: its buckets, and which of them changed."),
+    el("p", { class: "sub" }, `Published in the last ${s.recent_hours || 24} hours. Click a version to see its manifest: its buckets, and which of them changed.`),
     recentTable(s),
     el("h2", {}, "Server"),
     details(s),

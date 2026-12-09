@@ -44,7 +44,8 @@ from pacdelta.manifest import FormatError, Manifest, dict_path, manifest_path, o
 
 DAY = 86400
 DAYS = 30  # days of daily activity on the page
-RECENT = 40  # versions in the "recent versions" list
+RECENT_HOURS = 24  # the "recent versions" list: versions published in this many hours
+RECENT_MIN = 10  # ... but at least this many
 CACHE_FORMAT = 1
 VIEW_FORMAT = 2  # of manifests/<id>.json; a change rewrites them all
 # Top-level directories of the store, as the page groups them.
@@ -378,6 +379,13 @@ def write_manifest_views(root: Path, out: Path, costs: Costs, status: dict) -> N
             path.unlink(missing_ok=True)
 
 
+def recent(versions: list[dict], now: int) -> list[dict]:
+    """Versions published in the last RECENT_HOURS (at least RECENT_MIN), newest first."""
+    since = now - RECENT_HOURS * 3600
+    n = sum(1 for v in versions if v["published"] >= since)
+    return versions[-max(n, RECENT_MIN) :][::-1]
+
+
 def build(root: Path, cache: dict, mirror: str | None, units: list[str]) -> tuple[dict, Costs]:
     now = int(time.time())
     index = read_json(root / "index.json")
@@ -432,7 +440,8 @@ def build(root: Path, cache: dict, mirror: str | None, units: list[str]) -> tupl
         "settings": state.get("settings", {}),
         "repos": repos,
         "days": days,
-        "recent": versions[-RECENT:][::-1],
+        "recent": recent(versions, now),
+        "recent_hours": RECENT_HOURS,
         "storage": storage(root),
         "units": {unit: unit_info(unit) for unit in units},
     }, costs
