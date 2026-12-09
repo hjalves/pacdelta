@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manifest · pacdelta status</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="archpkg-logo-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<style>
+.crumbs { font-size: 0.9rem; margin: 0 0 0.75rem; }
+h1 .mono { font-size: 0.8em; }
+.changes { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0.75rem; margin-top: 0.5rem; }
+.changes .tile ul { margin: 0.3rem 0 0; padding-left: 1.1rem; font-size: 0.9rem; }
+.changes .tile li { overflow-wrap: anywhere; }
+.changes .ver { color: var(--muted); }
+td.pkgs { white-space: normal; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.85em; min-width: 16rem; }
+td.idx { color: var(--muted); }
+.badge { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 0 0.4em; border-radius: 4px;
+  background: color-mix(in srgb, var(--s1) 18%, transparent); color: var(--fg); margin-left: 0.4em; }
+.badge.dropped { background: color-mix(in srgb, var(--muted) 20%, transparent); }
+.filter { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+.filter input[type=search] { font: inherit; font-size: 0.92rem; padding: 0.35rem 0.6rem; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); min-width: min(22rem, 100%); }
+.filter label { font-size: 0.9rem; color: var(--muted); display: inline-flex; gap: 0.35rem; align-items: center; white-space: nowrap; }
+pre.json { background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.8rem 1rem;
+  overflow: auto; max-height: 32rem; font-size: 0.8rem; }
+details summary { cursor: pointer; color: var(--accent); font-size: 0.92rem; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="favicon.svg" alt="" width="22" height="22"> pacdelta status</a>
+    <nav>
+      <a href="https://delta.archpkg.org/">Delta store</a>
+      <a href="https://archpkg.org/">About</a>
+      <a href="https://github.com/hjalves/pacdelta">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <p class="crumbs"><a href="./">← Status</a></p>
+  <div id="app"><p class="sub">Loading…</p></div>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+</main>
+<footer>
+  <div class="wrap">
+    <a href="https://archpkg.org/">archpkg.org</a> ·
+    <a href="https://github.com/hjalves/pacdelta/blob/main/src/pacdelta/manifest.py">manifest format</a> ·
+    not affiliated with Arch Linux
+  </div>
+</footer>
+<script>
+"use strict";
+const STORE = "https://delta.archpkg.org/";
+const PAGE = 200;  // bucket rows shown at a time
+
+const nf = new Intl.NumberFormat("en");
+function num(n) { return n == null ? "–" : nf.format(n); }
+function bytes(n) {
+  if (n == null) return "–";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + " " + units[i];
+}
+function abs(t) {
+  return t ? new Date(t * 1000).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
+}
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) if (c != null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return node;
+}
+function table(headers, rows) {
+  return el("table", {},
+    el("thead", {}, el("tr", {}, headers.map(h => el("th", { class: h.num ? "num" : null }, h.label ?? h)))),
+    el("tbody", {}, rows));
+}
+
+// "name-1.2.3-1" -> ["name", "1.2.3-1"] (pkgver and pkgrel never contain "-")
+function splitDirname(d) {
+  const parts = d.split("-");
+  return parts.length < 3 ? [d, ""] : [parts.slice(0, -2).join("-"), parts.slice(-2).join("-")];
+}
+// tar owner fields: uid (8) gid (8) uname (32) gname (32), octal numbers, NUL-padded names
+function decodeOwner(hex) {
+  const b = hex.match(/../g).map(h => parseInt(h, 16));
+  const str = (from, len) => String.fromCharCode(...b.slice(from, from + len)).replace(/\0.*$/s, "").trim();
+  const oct = s => s ? parseInt(s, 8) : null;
+  return { uid: oct(str(0, 8)), gid: oct(str(8, 8)), uname: str(16, 32), gname: str(48, 32) };
+}
+function objectUrl(dict, id) { return `${STORE}objects/${dict}/${id.slice(0, 2)}/${id}.zst`; }
+
+function packageChanges(view) {
+  const before = new Map(), after = new Map();
+  for (const [, , pkgs] of view.dropped) for (const d of pkgs) { const [n, v] = splitDirname(d); before.set(n, v); }
+  for (const [, , isNew, pkgs] of view.objects) if (isNew) for (const d of pkgs) { const [n, v] = splitDirname(d); after.set(n, v); }
+  const updated = [], added = [], removed = [], carried = [];
+  for (const [n, v] of after) {
+    if (!before.has(n)) added.push([n, v]);
+    else if (before.get(n) !== v) updated.push([n, before.get(n), v]);
+    else carried.push([n, v]);
+  }
+  for (const [n, v] of before) if (!after.has(n)) removed.push([n, v]);
+  return { updated, added, removed, carried };
+}
+
+function summary(view) {
+  const m = view.manifest;
+  const owner = decodeOwner(m.owner);
+  const total = view.objects.reduce((a, o) => a + (o[1] || 0), 0);
+  const avgBases = (2 ** 64 / Number(m.cut_below)).toFixed(1).replace(/\.0$/, "");
+  const items = [
+    ["Repository", `${m.repo} (${m.arch})`],
+    ["Database sha256", el("span", { class: "mono" }, m.sha256)],
+    ["Database size", `${bytes(m.size)} gzip (level ${m.gzip_level}), ${bytes(m.tar_size)} as tar`],
+    ["Upstream modified", abs(m.last_modified)],
+    ["Buckets", `${num(view.objects.length)}, ${bytes(total)} compressed`],
+    ["Chunking", `${avgBases} package bases per bucket on average${m.families ? ", cut where the name prefix changes" : ""}${m.hot ? ", hot bases alone" : ""}`],
+    ["Dictionary", el("a", { class: "mono", href: `${STORE}dicts/${m.zstd_dict}.zdict` }, m.zstd_dict)],
+    ["Hot list", m.hot ? el("a", { class: "mono", href: `${STORE}hot/${m.hot}.zst` }, m.hot) : "none"],
+    ["Owner of the entries", `${owner.uname} (uid ${owner.uid}) : ${owner.gname} (gid ${owner.gid})`],
+    ["Manifest", [el("a", { class: "mono", href: `${STORE}manifests/${view.id}.json.zst` }, `${view.id}.json.zst`),
+      ` · ${bytes(view.compressed_size)} · format ${m.format}`]],
+  ];
+  return el("dl", { class: "details" }, items.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
+}
+
+function changes(view) {
+  if (!view.previous) return [el("p", { class: "sub" }, "No previous version to compare with.")];
+  const fresh = view.objects.filter(o => o[2]);
+  const freshBytes = fresh.reduce((a, o) => a + (o[1] || 0), 0);
+  const { updated, added, removed, carried } = packageChanges(view);
+  const list = (items, render) => items.length ? el("ul", {}, items.slice(0, 50).map(render), items.length > 50 ? el("li", {}, `and ${items.length - 50} more`) : null) : el("p", { class: "sub", style: "margin:0.3rem 0 0" }, "none");
+  const prev = el("a", { class: "mono", href: `manifest.html?id=${view.previous.id}` }, view.previous.sha256.slice(0, 12));
+  return [
+    el("p", { class: "sub" }, "Compared with the previous version ", prev, ": ",
+      `${num(fresh.length)} new bucket${fresh.length === 1 ? "" : "s"} (${bytes(freshBytes)}) replace ${num(view.dropped.length)}. `,
+      "A client on the previous version downloads these new buckets and the manifest, unless it gets a patch."),
+    el("div", { class: "changes" },
+      el("div", { class: "tile" }, el("div", { class: "label" }, `Updated (${updated.length})`),
+        list(updated, ([n, a, b]) => el("li", {}, el("span", { class: "mono" }, n), " ", el("span", { class: "ver" }, `${a} → ${b}`)))),
+      el("div", { class: "tile" }, el("div", { class: "label" }, `Added (${added.length})`),
+        list(added, ([n, v]) => el("li", {}, el("span", { class: "mono" }, n), " ", el("span", { class: "ver" }, v)))),
+      el("div", { class: "tile" }, el("div", { class: "label" }, `Removed (${removed.length})`),
+        list(removed, ([n, v]) => el("li", {}, el("span", { class: "mono" }, n), " ", el("span", { class: "ver" }, v)))),
+      el("div", { class: "tile" }, el("div", { class: "label" }, `Unchanged, in a new bucket (${carried.length})`),
+        el("p", { class: "sub", style: "margin:0.3rem 0 0" },
+          carried.length ? "Neighbours of a changed package, downloaded again with its bucket: " : "None: every new bucket only holds changed packages.",
+          carried.slice(0, 20).map(([n]) => n).join(", "), carried.length > 20 ? ", …" : ""))),
+  ];
+}
+
+function bucketRow(view, o, index, dropped) {
+  const [id, size, isNew, pkgs] = dropped ? [o[0], o[1], false, o[2]] : o;
+  const dict = view.manifest.zstd_dict;  // (a retrained dictionary would differ, but then every bucket is new)
+  return el("tr", {},
+    el("td", { class: "num idx" }, dropped ? "" : num(index + 1)),
+    el("td", {}, el("a", { class: "mono", href: objectUrl(dict, id), title: "compressed bucket (zstd, with the dictionary)" }, id),
+      isNew ? el("span", { class: "badge" }, "new") : null, dropped ? el("span", { class: "badge dropped" }, "dropped") : null),
+    el("td", { class: "num" }, bytes(size)),
+    el("td", { class: "pkgs" }, pkgs.join("  ")));
+}
+
+function buckets(view) {
+  const input = el("input", { type: "search", placeholder: "Filter by package or bucket ID", "aria-label": "Filter buckets" });
+  const onlyNew = el("input", { type: "checkbox" });
+  const tbody = el("tbody", {});
+  const more = el("button", { class: "toggle", type: "button" });
+  const count = el("span", { class: "sub", style: "margin:0" });
+  let shown = PAGE;
+  const indexed = view.objects.map((o, i) => [o, i, (o[0] + " " + o[3].join(" ")).toLowerCase()]);
+  const draw = () => {
+    const q = input.value.trim().toLowerCase();
+    const rows = indexed.filter(([o, , text]) => (!onlyNew.checked || o[2]) && (!q || text.includes(q)));
+    tbody.replaceChildren(...rows.slice(0, shown).map(([o, i]) => bucketRow(view, o, i, false)));
+    count.textContent = `${num(rows.length)} of ${num(view.objects.length)} buckets`;
+    more.hidden = rows.length <= shown;
+    more.textContent = `Show ${num(Math.min(PAGE * 5, rows.length - shown))} more`;
+  };
+  input.addEventListener("input", () => { shown = PAGE; draw(); });
+  onlyNew.addEventListener("change", () => { shown = PAGE; draw(); });
+  more.addEventListener("click", () => { shown += PAGE * 5; draw(); });
+  draw();
+  const t = table([{ label: "#", num: true }, "Bucket", { label: "Size", num: true }, "Packages"], []);
+  t.querySelector("tbody").replaceWith(tbody);
+  const parts = [
+    el("div", { class: "filter" }, input, view.previous ? el("label", {}, onlyNew, "only new buckets") : null, count),
+    el("div", { class: "scroll" }, t), more,
+  ];
+  if (view.dropped.length) {
+    parts.push(el("h2", {}, "Dropped buckets"),
+      el("p", { class: "sub" }, "Buckets of the previous version that this one no longer uses."),
+      el("div", { class: "scroll" }, table([{ label: "", num: true }, "Bucket", { label: "Size", num: true }, "Packages"],
+        view.dropped.map(o => bucketRow(view, o, 0, true)))));
+  }
+  return parts;
+}
+
+function rawJson(view) {
+  // the manifest as stored, with the bucket IDs back in place
+  const m = Object.assign({}, view.manifest, { objects: view.objects.map(o => o[0]) });
+  const pre = el("pre", { class: "json" });
+  const details = el("details", {}, el("summary", {}, "Show the manifest as JSON"), pre);
+  details.addEventListener("toggle", () => {
+    if (details.open && !pre.textContent) {
+      // cut_below is a 64-bit integer: sent as a string, shown as the number it is
+      pre.textContent = JSON.stringify(m, null, 1).replace(/"cut_below": "(\d+)"/, '"cut_below": $1');
+    }
+  });
+  return details;
+}
+
+function render(view) {
+  const m = view.manifest;
+  document.title = `${m.repo} ${m.sha256.slice(0, 12)} · manifest · pacdelta status`;
+  document.getElementById("app").replaceChildren(
+    el("h1", {}, `${m.repo} `, el("span", { class: "mono" }, m.sha256.slice(0, 12))),
+    el("p", { class: "sub" }, `Manifest ${view.id}: how a client rebuilds this exact database from buckets. Upstream modified ${abs(m.last_modified)}.`),
+    summary(view),
+    el("h2", {}, "What changed"),
+    ...changes(view),
+    el("h2", {}, "Buckets"),
+    el("p", { class: "sub" }, "In manifest order: concatenated, they are the database's tar archive (packages sorted by name)."),
+    ...buckets(view),
+    el("h2", {}, "Raw manifest"),
+    rawJson(view),
+  );
+}
+
+async function main() {
+  const app = document.getElementById("app");
+  const id = new URLSearchParams(location.search).get("id") || "";
+  if (!/^[0-9a-f]{16}$/.test(id)) {
+    app.replaceChildren(el("p", { class: "error" }, "No manifest ID given. Pick a version on the ", el("a", { href: "./" }, "status page"), "."));
+    return;
+  }
+  try {
+    const r = await fetch(`manifests/${id}.json`);
+    if (r.status === 404) {
+      app.replaceChildren(el("p", {}, "This page only keeps the manifests of recent versions. ",
+        "The original is still on the delta store: ", el("a", { class: "mono", href: `${STORE}manifests/${id}.json.zst` }, `manifests/${id}.json.zst`),
+        " (zstd-compressed JSON)."));
+      return;
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (e) {
+    app.replaceChildren(el("p", { class: "error" }, "Could not load the manifest: " + e.message));
+  }
+}
+main();
+</script>
+</body>
+</html>

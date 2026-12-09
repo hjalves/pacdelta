@@ -3,6 +3,7 @@
 # by pacdelta-status.timer (/opt/pacdelta/tools/status/status.py).
 delta-status.archpkg.org {
 	root * /srv/www/delta-status
+	encode zstd gzip
 	# the page and its data change on every refresh
 	header Cache-Control "no-cache"
 	header /status.json Access-Control-Allow-Origin "*"

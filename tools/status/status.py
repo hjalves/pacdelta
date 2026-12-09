@@ -8,6 +8,13 @@ writes is replaced atomically) and writes one JSON file for index.html:
         --cache /var/lib/pacdelta-status/cache.json \
         --mirror 'https://mirror.example/archlinux/$repo/os/$arch'
 
+It also writes manifests/<id>.json, a readable copy of the manifest of every
+version the page lists (the recent ones and each repository's current one):
+its fields, and every bucket with its compressed size and packages, marking
+the buckets that are new since the previous version and those it dropped.
+Manifests never change, so each is written once and removed when the page
+stops listing it.
+
 What it costs is cached in --cache: package counts (one parse per database
 version), and per version the bytes a client already on the previous version
 downloads to get it (the patch when there was one, else the new buckets).
@@ -27,16 +34,19 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from compression import zstd
+from dataclasses import asdict
 from pathlib import Path
 
 from pacdelta import __version__
-from pacdelta.db import UnsupportedDatabase, gzip_decompress, split_tar
-from pacdelta.manifest import FormatError, Manifest, manifest_path, object_path, patch_path
+from pacdelta.db import UnsupportedDatabase, gzip_decompress, parse_bucket, split_tar
+from pacdelta.manifest import FormatError, Manifest, dict_path, manifest_path, object_path, patch_path
 
 DAY = 86400
 DAYS = 30  # days of daily activity on the page
 RECENT = 40  # versions in the "recent versions" list
 CACHE_FORMAT = 1
+VIEW_FORMAT = 2  # of manifests/<id>.json; a change rewrites them all
 # Top-level directories of the store, as the page groups them.
 AREAS = {
     "objects": "Buckets (objects/)",
@@ -248,6 +258,8 @@ def repo_status(root: Path, repo: str, entry: dict, state: dict, costs: Costs, n
                 "published": new["published"],
                 "sha256": new["sha256"],
                 "size": new.get("size"),
+                "manifest": new.get("manifest"),
+                "previous": old.get("manifest") if old else None,
                 "update": update[0] if update else None,
                 "via": update[1] if update else ("raw" if new.get("raw") else None),
                 "reason": new.get("reason"),
@@ -263,6 +275,7 @@ def repo_status(root: Path, repo: str, entry: dict, state: dict, costs: Costs, n
         "sha256": entry["sha256"],
         "size": entry["size"],
         "manifest": entry.get("manifest"),
+        "previous": log[-2].get("manifest") if current and len(log) > 1 else None,
         "packages": costs.packages(entry["sha256"], root / ".pacdelta" / f"{repo}.db"),
         "buckets": len(manifest.objects) if manifest else None,
         "last_modified": rs.get("last_modified"),
@@ -281,7 +294,91 @@ def repo_status(root: Path, repo: str, entry: dict, state: dict, costs: Costs, n
     }, versions
 
 
-def build(root: Path, cache: dict, mirror: str | None, units: list[str]) -> dict:
+class BucketReader:
+    """Package names in buckets, decompressed once per run."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self._dicts: dict[str, zstd.ZstdDict] = {}
+        self._packages: dict[tuple[str, str], list[str]] = {}
+
+    def packages(self, dict_id: str, object_id: str) -> list[str]:
+        key = (dict_id, object_id)
+        if key not in self._packages:
+            if dict_id not in self._dicts:
+                self._dicts[dict_id] = zstd.ZstdDict((self.root / dict_path(dict_id)).read_bytes())
+            try:
+                data = (self.root / object_path(dict_id, object_id)).read_bytes()
+                bucket = zstd.decompress(data, zstd_dict=self._dicts[dict_id])
+                names = [p.dirname.decode(errors="replace") for p in parse_bucket(bucket)]
+            except OSError, zstd.ZstdError, UnsupportedDatabase:
+                names = []
+            self._packages[key] = names
+        return self._packages[key]
+
+
+def manifest_view(root: Path, costs: Costs, reader: BucketReader, manifest_id: str, previous_id: str | None) -> dict:
+    """A manifest as the viewer shows it: its fields, its buckets, and what changed."""
+    manifest = costs.manifest(manifest_id)
+    assert manifest is not None
+    previous = costs.manifest(previous_id)
+    old = set(previous.objects) if previous else None
+
+    def size(m: Manifest, object_id: str) -> int | None:
+        try:
+            return (root / object_path(m.zstd_dict, object_id)).stat().st_size
+        except OSError:
+            return None
+
+    fields = asdict(manifest)
+    fields["objects"] = None  # the IDs are in "objects" below, in this order
+    fields["cut_below"] = str(manifest.cut_below)  # 64-bit: too big for a JavaScript number
+    new = set(manifest.objects)
+    return {
+        "format": VIEW_FORMAT,
+        "id": manifest_id,
+        "compressed_size": costs.manifest_size(manifest_id),
+        "manifest": fields,
+        "previous": {"id": previous_id, "sha256": previous.sha256} if previous else None,
+        # [object ID, compressed size, new since the previous version, packages]
+        "objects": [
+            [i, size(manifest, i), old is not None and i not in old, reader.packages(manifest.zstd_dict, i)]
+            for i in manifest.objects
+        ],
+        # buckets of the previous version that this one no longer uses
+        "dropped": [
+            [i, size(previous, i), reader.packages(previous.zstd_dict, i)] for i in previous.objects if i not in new
+        ]
+        if previous
+        else [],
+    }
+
+
+def write_manifest_views(root: Path, out: Path, costs: Costs, status: dict) -> None:
+    wanted = {r["manifest"]: r.get("previous") for r in status["repos"] if r.get("manifest")}
+    for v in status["recent"]:
+        if v.get("manifest"):
+            wanted[v["manifest"]] = v.get("previous")
+    directory = out / "manifests"
+    directory.mkdir(exist_ok=True)
+    marker = directory / ".format"
+    if not marker.exists() or marker.read_text().strip() != str(VIEW_FORMAT):
+        for path in directory.glob("*.json"):
+            path.unlink()
+        write_atomic(marker, f"{VIEW_FORMAT}\n".encode())
+    reader = BucketReader(root)
+    for manifest_id, previous_id in wanted.items():
+        path = directory / f"{manifest_id}.json"
+        if path.exists() or costs.manifest(manifest_id) is None:
+            continue
+        view = manifest_view(root, costs, reader, manifest_id, previous_id)
+        write_atomic(path, (json.dumps(view, separators=(",", ":")) + "\n").encode())
+    for path in directory.glob("*.json"):
+        if path.stem not in wanted:
+            path.unlink(missing_ok=True)
+
+
+def build(root: Path, cache: dict, mirror: str | None, units: list[str]) -> tuple[dict, Costs]:
     now = int(time.time())
     index = read_json(root / "index.json")
     state = read_json(root / ".pacdelta" / "state.json")
@@ -338,7 +435,7 @@ def build(root: Path, cache: dict, mirror: str | None, units: list[str]) -> dict
         "recent": versions[-RECENT:][::-1],
         "storage": storage(root),
         "units": {unit: unit_info(unit) for unit in units},
-    }
+    }, costs
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -361,9 +458,11 @@ def main(argv: list[str] | None = None) -> int:
     if cache.get("format") != CACHE_FORMAT:
         cache = {"format": CACHE_FORMAT}
     # The cache only grows by a few numbers per database version: no pruning.
-    status = build(args.store, cache, args.mirror, units)
+    status, costs = build(args.store, cache, args.mirror, units)
 
     args.out.mkdir(parents=True, exist_ok=True)
+    # before status.json, so every manifest the page links to exists
+    write_manifest_views(args.store, args.out, costs, status)
     write_atomic(args.out / "status.json", (json.dumps(status, separators=(",", ":")) + "\n").encode())
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(cache_path, json.dumps(cache, separators=(",", ":")).encode())
