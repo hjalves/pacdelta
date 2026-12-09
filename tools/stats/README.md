@@ -8,10 +8,13 @@ the bytes of each, plus crawler and browser traffic. It is meant to tell
 whether patches are worth computing (see `patch_versions` in
 `pacdelta-server config`).
 
-    /opt/pacdelta/bin/python stats.py --store /srv/www/pacdelta [--days 7] [--json]
+    sudo python3 stats.py [--days 7] [--json]
+    sudo /opt/pacdelta/bin/python stats.py --store /srv/www/pacdelta
 
-`--store` is needed for patch ages (it reads the store's history and imports
-the pacdelta package); `--log FILE` reads another log (default:
+It runs with the system Python (3.13 or later) and needs root (or the caddy
+user) to read the log. `--store` adds patch ages (how many versions behind
+the client was); it reads the store's history with the pacdelta package, so
+run it with the pacdelta venv's Python; `--log FILE` reads another log (default:
 `/var/log/caddy/delta.archpkg.org.log` and its rotated files, gzipped or not).
 
 A manifest fetch counts as a bucket update; `pacdelta get` also fetches one.

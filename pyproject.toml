@@ -23,3 +23,7 @@ version = { attr = "pacdelta.__version__" }
 
 [tool.ruff]
 line-length = 120
+
+[tool.ruff.per-file-target-version]
+# runs with the system Python (Debian 13: 3.13) when it doesn't need pacdelta
+"tools/stats/*" = "py313"

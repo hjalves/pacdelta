@@ -69,7 +69,7 @@ def entries(files: list[Path]):
                 try:
                     e = json.loads(line)
                     r = e["request"]
-                except ValueError, KeyError:
+                except (ValueError, KeyError):
                     continue
                 yield e, r
 
@@ -78,7 +78,10 @@ def history_index(store: Path | None) -> dict[str, dict[str, int]]:
     """repo -> {sha256 prefix (16 hex) -> position in that repo's history}."""
     if store is None:
         return {}
-    from pacdelta.manifest import HistoryMonth
+    try:
+        from pacdelta.manifest import HistoryMonth
+    except ImportError:
+        raise SystemExit("error: --store needs the pacdelta package: run it with /opt/pacdelta/bin/python") from None
 
     index: dict[str, dict[str, int]] = {}
     for repo_dir in sorted((store / "history").iterdir()):
@@ -251,7 +254,11 @@ def main(argv: list[str] | None = None) -> int:
     since = None
     if args.days:
         since = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=args.days)).timestamp()
-    days = collect(files, history_index(args.store), since)
+    try:
+        days = collect(files, history_index(args.store), since)
+    except PermissionError as e:
+        print(f"error: cannot read {e.filename}: run it with sudo (the log is readable by caddy only)", file=sys.stderr)
+        return 1
     if args.json:
         json.dump(as_json(days), sys.stdout, indent=1)
         print()
