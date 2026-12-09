@@ -1,0 +1,10 @@
+[Unit]
+Description=pacdelta: refresh the status page every 5 minutes
+
+[Timer]
+# two minutes after each update run (pacdelta-update.timer runs at :00, :10, ...)
+OnCalendar=*:2/5
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

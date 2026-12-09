@@ -1,0 +1,10 @@
+
+# pacdelta status page: index.html (static) + status.json, written every 5 minutes
+# by pacdelta-status.timer (/opt/pacdelta/tools/status/status.py).
+delta-status.archpkg.org {
+	root * /srv/www/delta-status
+	# the page and its data change on every refresh
+	header Cache-Control "no-cache"
+	header /status.json Access-Control-Allow-Origin "*"
+	file_server
+}

@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pacdelta status</title>
+<meta name="description" content="Status of the pacdelta delta store at delta.archpkg.org">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 29 28H3z' fill='%231584bd'/%3E%3Cpath d='M16 11 23 24H9z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: light;
+  --bg: #ffffff; --bg-alt: #f4f7fa; --fg: #1d2329; --muted: #5b6672;
+  --line: #dde3ea; --accent: #1584bd; --code-bg: #eef2f6; --hover: #eaf3f9;
+  --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+  /* chart roles (validated: dataviz validate_palette.js, light on #ffffff) */
+  --grid: #e7e7e7; --axis: #c2c2c2;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  --good-text: #006c10; --critical-text: #b42324; --warning-text: #8a5a00;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #12161a; --bg-alt: #181d22; --fg: #e4e8ec; --muted: #9aa5b1;
+    --line: #2a323a; --accent: #3aa9e0; --code-bg: #1e252c; --hover: #1b2731;
+    /* validated on #12161a */
+    --grid: #262d34; --axis: #47505a;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b;
+    --good-text: #53c556; --critical-text: #f07778; --warning-text: #fbb315;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+.wrap { max-width: 70rem; margin: 0 auto; padding: 0 1.25rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: var(--mono); font-size: 0.9em; }
+
+.top { position: sticky; top: 0; z-index: 10; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); }
+.bar { display: flex; align-items: center; justify-content: space-between; height: 3.25rem; gap: 1rem; }
+.brand { display: flex; align-items: center; gap: 0.5rem; font-weight: 700; color: var(--fg); }
+.brand:hover { text-decoration: none; }
+.top nav { display: flex; gap: 1.2rem; font-size: 0.95rem; }
+.top nav a { color: var(--muted); }
+.top nav a:hover { color: var(--fg); text-decoration: none; }
+main.wrap { padding-top: 1.75rem; padding-bottom: 3rem; }
+#app { transition: opacity 0.2s; }
+#app.loading { opacity: 0.55; }
+
+h1 { font-size: 1.5rem; margin: 0 0 0.25rem; }
+h2 { font-size: 1.1rem; margin: 2.5rem 0 0.25rem; }
+.sub { color: var(--muted); font-size: 0.9rem; margin: 0 0 1rem; }
+
+/* status banner: icon + label, never color alone */
+.banner { display: flex; gap: 0.75rem; align-items: flex-start; padding: 0.9rem 1rem; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--bg-alt); margin: 1rem 0 1.5rem; }
+.banner .icon { flex: none; width: 1.5rem; height: 1.5rem; border-radius: 50%; display: grid; place-items: center;
+  color: #fff; font-weight: 700; font-size: 0.9rem; line-height: 1; }
+.banner.good .icon { background: var(--good); }
+.banner.warning .icon { background: var(--warning); color: #0b0b0b; }
+.banner.critical .icon { background: var(--critical); }
+.banner strong { display: block; }
+.banner ul { margin: 0.2rem 0 0; padding-left: 1.1rem; color: var(--muted); font-size: 0.92rem; }
+
+/* stat tiles */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.75rem; }
+.tile { border: 1px solid var(--line); border-radius: 10px; padding: 0.8rem 1rem; }
+.tile .label { color: var(--muted); font-size: 0.85rem; }
+.tile .value { font-size: 1.6rem; font-weight: 600; line-height: 1.3; }
+.tile .note { color: var(--muted); font-size: 0.85rem; }
+
+/* tables */
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tbody tr:hover { background: var(--hover); }
+td .muted, .muted { color: var(--muted); }
+.pill { display: inline-flex; align-items: center; gap: 0.35em; font-size: 0.85rem; }
+.pill::before { content: ""; width: 0.55em; height: 0.55em; border-radius: 50%; background: var(--muted); }
+.pill.good::before { background: var(--good); }
+.pill.warning::before { background: var(--warning); }
+.pill.critical::before { background: var(--critical); }
+.pill.idle::before { background: var(--axis); }
+
+/* charts */
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1rem 0.6rem; position: relative; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.4rem 1.1rem; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.4rem; }
+.legend span { display: inline-flex; align-items: center; gap: 0.4em; }
+.legend i { width: 0.75em; height: 0.75em; border-radius: 3px; display: inline-block; }
+.chart svg { display: block; width: 100%; overflow: visible; }
+.chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+.chart .base { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
+.chart .hit { fill: transparent; cursor: default; outline: none; }
+.chart .hit:hover, .chart .hit:focus { fill: color-mix(in srgb, var(--fg) 5%, transparent); }
+.tip { position: absolute; pointer-events: none; z-index: 5; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 0.45rem 0.65rem; font-size: 0.82rem; box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+  min-width: 9rem; display: none; }
+.tip .head { color: var(--muted); margin-bottom: 0.2rem; }
+.tip .row { display: flex; align-items: center; gap: 0.45rem; }
+.tip .row b { font-variant-numeric: tabular-nums; }
+.tip .key { width: 0.8rem; height: 2px; border-radius: 1px; flex: none; }
+.tip .row .name { color: var(--muted); }
+.toggle { background: none; border: 0; padding: 0.2rem 0; color: var(--accent); font: inherit; font-size: 0.85rem; cursor: pointer; }
+.toggle:hover { text-decoration: underline; }
+.tableview { margin-top: 0.5rem; max-height: 22rem; overflow: auto; }
+.tableview[hidden] { display: none; }
+
+/* storage: tall segmented bar */
+.segbar { display: flex; gap: 2px; height: 28px; margin: 0.4rem 0 0.6rem; }
+.segbar div { border-radius: 4px; min-width: 2px; color: #fff; font-size: 0.8rem; font-weight: 600;
+  display: flex; align-items: center; padding-left: 0.45rem; white-space: nowrap; overflow: visible; }
+.segbar div.dark-ink { color: #0b0b0b; }
+.segbar div:focus { outline: 2px solid var(--fg); outline-offset: 1px; }
+
+dl.details { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1.25rem; margin: 0.5rem 0 0; font-size: 0.92rem; }
+dl.details dt { color: var(--muted); }
+dl.details dd { margin: 0; }
+
+footer { border-top: 1px solid var(--line); padding: 1.5rem 0 2.5rem; color: var(--muted); font-size: 0.9rem; }
+.error { color: var(--critical-text); }
+@media (max-width: 40rem) {
+  .top nav a:not(:last-child) { display: none; }
+  dl.details { grid-template-columns: 1fr; gap: 0 0; }
+  dl.details dd { margin-bottom: 0.5rem; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="/"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 29 28H3z" fill="#1584bd"/><path d="M16 11 23 24H9z" fill="#fff"/></svg> pacdelta status</a>
+    <nav>
+      <a href="https://delta.archpkg.org/">Delta store</a>
+      <a href="https://archpkg.org/">About</a>
+      <a href="https://github.com/hjalves/pacdelta">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1>delta.archpkg.org</h1>
+  <p class="sub" id="subtitle">Loading…</p>
+  <div id="app" class="loading"></div>
+  <noscript><p>This page needs JavaScript. The raw data is in <a href="status.json">status.json</a>.</p></noscript>
+</main>
+<footer>
+  <div class="wrap" id="foot">
+    <a href="https://archpkg.org/">archpkg.org</a> ·
+    <a href="status.json">status.json</a> ·
+    not affiliated with Arch Linux
+  </div>
+</footer>
+<script>
+"use strict";
+const STALE_DATA = 20 * 60;      // status.json older than this: warn
+const STALE_RUN = 30 * 60;       // no finished update run for this long: warn
+const BEHIND_GRACE = 30 * 60;    // upstream newer than published for this long: warn
+const MAIN_REPOS = ["core", "extra", "multilib"];
+// chart groups: fixed order, so a color always means the same repositories
+const GROUPS = [
+  { key: "core", label: "core", color: "var(--s1)", repos: r => r === "core" },
+  { key: "extra", label: "extra", color: "var(--s2)", repos: r => r === "extra" },
+  { key: "multilib", label: "multilib", color: "var(--s3)", repos: r => r === "multilib" },
+  { key: "other", label: "testing & unstable", color: "var(--s4)", repos: r => !MAIN_REPOS.includes(r) },
+];
+
+let data = null;
+
+// ---------- formatting ----------
+const nf = new Intl.NumberFormat("en");
+function num(n) { return n == null ? "–" : nf.format(n); }
+function bytes(n) {
+  if (n == null) return "–";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + " " + units[i];
+}
+function now() { return Date.now() / 1000; }
+function dur(s) {
+  s = Math.abs(Math.round(s));
+  if (s < 90) return s + " s";
+  if (s < 90 * 60) return Math.round(s / 60) + " min";
+  if (s < 36 * 3600) return Math.round(s / 3600) + " h";
+  return Math.round(s / 86400) + " days";
+}
+function ago(t) { if (!t) return "never"; const d = now() - t; return d < 0 ? "in " + dur(d) : dur(d) + " ago"; }
+function abs(t) {
+  if (!t) return "";
+  return new Date(t * 1000).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function shortDay(day) {
+  return new Date(day + "T00:00:00Z").toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+// ---------- DOM ----------
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) if (c != null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return node;
+}
+const SVG = "http://www.w3.org/2000/svg";
+function svg(tag, attrs) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v != null) node.setAttribute(k, v);
+  return node;
+}
+function time(t, extra) {
+  return el("span", { title: abs(t), "data-ago": t || "" }, ago(t), extra || "");
+}
+function pill(kind, label) { return el("span", { class: "pill " + kind }, label); }
+
+// ---------- health ----------
+function repoState(r, generated) {
+  const empty = r.raw.length && r.raw[r.raw.length - 1].sha256 === r.sha256;
+  const rawNow = r.raw.find(v => v.sha256 === r.sha256);
+  if (rawNow && rawNow.reason !== "empty") return ["critical", "Not reproducible"];
+  if (r.upstream_error) return ["warning", "Mirror unreachable"];
+  if (r.upstream && r.last_modified && r.upstream > r.last_modified) {
+    return generated - r.upstream > BEHIND_GRACE ? ["warning", "Behind"] : ["idle", "Updating"];
+  }
+  if (empty) return ["idle", "Empty"];
+  return ["good", "Current"];
+}
+
+function issues(s) {
+  const out = [];
+  const t = now();
+  if (t - s.generated > STALE_DATA) out.push(["warning", `Status data is ${dur(t - s.generated)} old.`]);
+  const upd = s.units["pacdelta-update.service"];
+  if (upd) {
+    if (upd.Result && upd.Result !== "success") {
+      out.push(["critical", `The last update run failed (${upd.Result}, exit status ${upd.ExecMainStatus}).`]);
+    }
+    if (upd.ExecMainExitTimestamp && s.generated - upd.ExecMainExitTimestamp > STALE_RUN && upd.ActiveState !== "activating") {
+      out.push(["warning", `No update run has finished for ${dur(s.generated - upd.ExecMainExitTimestamp)}.`]);
+    }
+  }
+  const train = s.units["pacdelta-train.service"];
+  if (train && train.Result && train.Result !== "success") {
+    out.push(["critical", `The last training/gc run failed (${train.Result}).`]);
+  }
+  for (const r of s.repos) {
+    const [kind, label] = repoState(r, s.generated);
+    if (kind === "critical") out.push([kind, `${r.repo}: current version is not reproducible, clients download it whole.`]);
+    else if (label === "Behind") out.push([kind, `${r.repo} is behind the mirror by ${dur(r.upstream - r.last_modified)}.`]);
+    else if (label === "Mirror unreachable") out.push([kind, `${r.repo}: mirror check failed (${r.upstream_error}).`]);
+    const month = s.generated - 30 * 86400;
+    const bad = r.raw.filter(v => v.reason !== "empty" && v.time >= month && v.sha256 !== r.sha256);
+    if (bad.length) out.push(["warning", `${r.repo}: ${bad.length} version${bad.length > 1 ? "s" : ""} in the last 30 days could not be reproduced.`]);
+  }
+  return out;
+}
+
+// ---------- charts ----------
+const tip = el("div", { class: "tip", role: "status" });
+function showTip(card, x, y, head, rows) {
+  tip.replaceChildren(el("div", { class: "head" }, head),
+    ...rows.map(([color, value, name]) => el("div", { class: "row" },
+      color ? el("span", { class: "key", style: `background:${color}` }) : null,
+      el("b", {}, value), el("span", { class: "name" }, name))));
+  if (tip.parentNode !== card) card.append(tip);
+  tip.style.display = "block";
+  const w = tip.offsetWidth, cw = card.clientWidth;
+  tip.style.left = Math.max(4, Math.min(cw - w - 4, x - w / 2)) + "px";
+  tip.style.top = Math.max(4, y - tip.offsetHeight - 10) + "px";
+}
+function hideTip() { tip.style.display = "none"; }
+
+function niceMax(v) {
+  if (v <= 0) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+function barPath(x, y, w, h, r) {
+  r = Math.min(r, h, w / 2);
+  if (h <= 0) return "";
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+}
+
+// Columns over days, stacked when there's more than one series.
+function columns(card, days, series, valueOf, fmtAxis, fmtValue, tipRows) {
+  const box = card.querySelector(".chart");
+  const draw = () => {
+    const W = Math.max(280, box.clientWidth), H = 200, top = 8, left = 44, bottom = 26;
+    const plotW = W - left - 4, plotH = H - top - bottom;
+    const totals = days.map(d => series.reduce((a, s) => a + valueOf(d, s), 0));
+    const max = niceMax(Math.max(...totals));
+    const g = svg("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img",
+      "aria-label": card.dataset.title });
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i++) {
+      const v = max * i / ticks, y = top + plotH - plotH * i / ticks;
+      if (i > 0) g.append(svg("line", { class: "grid", x1: left, x2: W - 4, y1: y, y2: y }));
+      const t = svg("text", { x: left - 6, y: y + 4, "text-anchor": "end" }); t.textContent = fmtAxis(v); g.append(t);
+    }
+    const band = plotW / days.length, bw = Math.min(24, Math.max(3, band * 0.66));
+    const every = Math.ceil(days.length / Math.max(2, Math.floor(plotW / 64)));
+    days.forEach((d, i) => {
+      const x = left + band * i + (band - bw) / 2;
+      let y = top + plotH;
+      const parts = series.map(s => [s, valueOf(d, s)]).filter(([, v]) => v > 0);
+      parts.forEach(([s, v], j) => {
+        const h = plotH * v / max, gap = j > 0 ? 2 : 0;  // 2px surface gap between segments
+        const last = j === parts.length - 1;
+        const hh = Math.max(0, h - gap);
+        y -= h;
+        g.append(last ? svg("path", { d: barPath(x, y, bw, hh, 4), fill: s.color })
+                      : svg("rect", { x, y, width: bw, height: hh, fill: s.color }));
+      });
+      if ((days.length - 1 - i) % every === 0) {
+        const t = svg("text", { x: x + bw / 2, y: H - 8, "text-anchor": "middle" }); t.textContent = shortDay(d.day); g.append(t);
+      }
+      const hit = svg("rect", { class: "hit", x: left + band * i, y: top, width: band, height: plotH, tabindex: 0,
+        "aria-label": `${shortDay(d.day)}: ${tipRows(d).map(r => r[2] + " " + r[1]).join(", ")}` });
+      const show = () => {
+        const r = hit.getBoundingClientRect(), c = card.getBoundingClientRect();
+        showTip(card, r.left - c.left + r.width / 2, top + (box.offsetTop) + plotH * (1 - totals[i] / max), shortDay(d.day), tipRows(d));
+      };
+      hit.addEventListener("pointerenter", show); hit.addEventListener("focus", show);
+      hit.addEventListener("pointerleave", hideTip); hit.addEventListener("blur", hideTip);
+      g.append(hit);
+    });
+    g.append(svg("line", { class: "base", x1: left, x2: W - 4, y1: top + plotH + 0.5, y2: top + plotH + 0.5 }));
+    box.replaceChildren(g);
+  };
+  draw();
+  card._draw = draw;
+}
+
+function tableToggle(card, makeTable) {
+  const view = el("div", { class: "tableview scroll", hidden: true });
+  const btn = el("button", { class: "toggle", type: "button", "aria-expanded": "false", onclick: () => {
+    const open = view.hidden;
+    view.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+    btn.textContent = open ? "Hide table" : "Show as table";
+    if (open) view.replaceChildren(makeTable());
+  } }, "Show as table");
+  card.append(btn, view);
+}
+
+function table(headers, rows) {
+  return el("table", {},
+    el("thead", {}, el("tr", {}, headers.map(h => el("th", { class: h.num ? "num" : null }, h.label ?? h)))),
+    el("tbody", {}, rows.map(r => el("tr", {}, r.map((c, i) =>
+      el("td", { class: headers[i].num ? "num" : null }, c))))));
+}
+
+// ---------- sections ----------
+function banner(s) {
+  const list = issues(s);
+  const worst = list.some(i => i[0] === "critical") ? "critical" : list.length ? "warning" : "good";
+  const title = worst === "good" ? "All repositories are up to date"
+    : worst === "critical" ? "Something needs attention" : "Mostly fine, with warnings";
+  const icon = worst === "good" ? "✓" : worst === "critical" ? "✕" : "!";
+  return el("div", { class: "banner " + worst, role: "status" },
+    el("span", { class: "icon", "aria-hidden": "true" }, icon),
+    el("div", {}, el("strong", {}, title),
+      list.length ? el("ul", {}, list.map(([, text]) => el("li", {}, text))) : null));
+}
+
+function tiles(s) {
+  const latest = s.recent[0];
+  const month = s.repos.reduce((a, r) => a + r.versions.month, 0);
+  const disk = s.storage.areas.reduce((a, x) => a + x.disk, 0);
+  const totalDelta = s.days.reduce((a, d) => a + d.delta, 0), totalFull = s.days.reduce((a, d) => a + d.full, 0);
+  return el("div", { class: "tiles" },
+    el("div", { class: "tile" }, el("div", { class: "label" }, "Last version published"),
+      el("div", { class: "value" }, latest ? time(latest.published) : "–"),
+      el("div", { class: "note" }, latest ? `${latest.repo} · ${abs(latest.published)}` : "")),
+    el("div", { class: "tile" }, el("div", { class: "label" }, "Versions in the last 30 days"),
+      el("div", { class: "value" }, num(month)),
+      el("div", { class: "note" }, `about ${num(Math.round(month / 30))} a day, ${s.repos.length} repositories`)),
+    el("div", { class: "tile" }, el("div", { class: "label" }, "Following every version, 30 days"),
+      el("div", { class: "value" }, bytes(totalDelta)),
+      el("div", { class: "note" }, `instead of ${bytes(totalFull)} of whole databases (${totalFull ? (100 - totalDelta / totalFull * 100).toFixed(1) : 0}% less)`)),
+    el("div", { class: "tile" }, el("div", { class: "label" }, "Store on disk"),
+      el("div", { class: "value" }, bytes(disk)),
+      el("div", { class: "note" }, `${bytes(s.storage.filesystem.free)} free on the server`)));
+}
+
+function repoTable(s) {
+  const headers = ["Repository", "Status", { label: "Packages", num: true }, { label: "Size", num: true },
+    "Upstream modified", "Published", { label: "Last update", num: true },
+    { label: "Versions 7 d", num: true }, { label: "30 d", num: true }, { label: "Patches", num: true }];
+  const rows = s.repos.map(r => {
+    const [kind, label] = repoState(r, s.generated);
+    const upd = r.latest_update == null ? el("span", { class: "muted" }, "–")
+      : el("span", { title: r.latest_via === "patch" ? "patch from the previous version" : "new buckets + manifest" },
+        bytes(r.latest_update), el("span", { class: "muted" }, " " + (r.latest_via || "")));
+    return [
+      el("a", { href: `https://delta.archpkg.org/history/${encodeURIComponent(r.repo)}/`, class: "mono",
+        title: `${num(r.versions.kept)} versions kept` + (r.versions.since ? `, since ${abs(r.versions.since)}` : "") }, r.repo),
+      pill(kind, label),
+      num(r.packages),
+      bytes(r.size),
+      r.last_modified ? time(r.last_modified) : "–",
+      r.published ? time(r.published) : "–",
+      upd,
+      num(r.versions.week), num(r.versions.month),
+      el("span", { title: bytes(r.patches.bytes) + " in total" }, num(r.patches.count)),
+    ];
+  });
+  return el("div", { class: "scroll" }, table(headers, rows));
+}
+
+function versionsChart(s) {
+  const card = el("div", { class: "card", "data-title": "Versions published per day, last 30 days, by repository group" });
+  card.append(el("div", { class: "legend" }, GROUPS.map(g => el("span", {}, el("i", { style: `background:${g.color}` }), g.label))),
+    el("div", { class: "chart" }));
+  const valueOf = (d, g) => Object.entries(d.versions).filter(([r]) => g.repos(r)).reduce((a, [, n]) => a + n, 0);
+  const rows = d => GROUPS.map(g => [g.color, num(valueOf(d, g)), g.label]);
+  requestAnimationFrame(() => columns(card, s.days, GROUPS, valueOf, v => num(Math.round(v)), num, rows));
+  tableToggle(card, () => table(["Day (UTC)", ...s.repos.map(r => ({ label: r.repo, num: true })), { label: "Total", num: true }],
+    s.days.slice().reverse().map(d => [d.day, ...s.repos.map(r => num(d.versions[r.repo] || 0)),
+      num(Object.values(d.versions).reduce((a, b) => a + b, 0))])));
+  return card;
+}
+
+function downloadChart(s) {
+  const card = el("div", { class: "card", "data-title": "Bytes per day for a client that follows every version, last 30 days" });
+  const one = [{ key: "delta", label: "pacdelta", color: "var(--s1)" }];
+  card.append(el("div", { class: "chart" }));
+  const rows = d => [["var(--s1)", bytes(d.delta), "with pacdelta"], [null, bytes(d.full), "whole databases"],
+    [null, d.full ? (d.full / Math.max(1, d.delta)).toFixed(0) + "×" : "–", "less"]];
+  requestAnimationFrame(() => columns(card, s.days, one, d => d.delta, v => bytes(v).replace(".0 ", " "), bytes, rows));
+  tableToggle(card, () => table(["Day (UTC)", { label: "pacdelta", num: true }, { label: "Whole databases", num: true }, { label: "Versions", num: true }],
+    s.days.slice().reverse().map(d => [d.day, bytes(d.delta), bytes(d.full), num(Object.values(d.versions).reduce((a, b) => a + b, 0))])));
+  return card;
+}
+
+function storageSection(s) {
+  const areas = s.storage.areas;
+  const named = ["objects", ".pacdelta", "manifests", "patches"];
+  const parts = named.map(n => areas.find(a => a.name === n)).filter(Boolean);
+  const rest = areas.filter(a => !named.includes(a.name));
+  parts.push({ name: "other", label: "History, raw, dictionary, hot list", disk: rest.reduce((a, x) => a + x.disk, 0) });
+  const colors = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)", "var(--s5)"];
+  const darkInk = [false, false, false, true, false];  // near-black label on yellow
+  const total = parts.reduce((a, p) => a + p.disk, 0);
+  const card = el("div", { class: "card" });
+  const segbar = el("div", { class: "segbar", role: "img",
+    "aria-label": "Disk use: " + parts.map(p => `${p.label} ${bytes(p.disk)} (${(p.disk / total * 100).toFixed(0)}%)`).join(", ") });
+  const canvas = document.createElement("canvas").getContext("2d");
+  canvas.font = "600 13px system-ui, sans-serif";
+  parts.forEach((p, i) => {
+    const share = p.disk / total;
+    const label = (share * 100).toFixed(0) + "%";
+    const seg = el("div", { style: `flex:${Math.max(share, 0.004)} 1 0;background:${colors[i]}`, class: darkInk[i] ? "dark-ink" : null,
+      tabindex: 0, "aria-label": `${p.label}: ${bytes(p.disk)}, ${label}` });
+    seg.dataset.label = label;
+    const show = () => { const r = seg.getBoundingClientRect(), c = card.getBoundingClientRect();
+      showTip(card, r.left - c.left + r.width / 2, r.top - c.top, p.label, [[colors[i], bytes(p.disk), label + " of the store"]]); };
+    seg.addEventListener("pointerenter", show); seg.addEventListener("focus", show);
+    seg.addEventListener("pointerleave", hideTip); seg.addEventListener("blur", hideTip);
+    segbar.append(seg);
+  });
+  // a part too narrow for its share prints none (the legend, tooltip and table have it)
+  const fit = () => segbar.querySelectorAll("div").forEach(seg => {
+    seg.textContent = seg.clientWidth >= canvas.measureText(seg.dataset.label).width + 14 ? seg.dataset.label : "";
+  });
+  requestAnimationFrame(fit);
+  card._draw = fit;
+  card.append(segbar,
+    el("div", { class: "legend" }, parts.map((p, i) => el("span", {}, el("i", { style: `background:${colors[i]}` }), `${p.label} · ${bytes(p.disk)}`))));
+  tableToggle(card, () => table(["Directory", "What", { label: "Files", num: true }, { label: "Size", num: true }, { label: "On disk", num: true }],
+    areas.map(a => [el("span", { class: "mono" }, a.name + "/"), a.label, num(a.files), bytes(a.bytes), bytes(a.disk)])));
+  const fs = s.storage.filesystem;
+  return [card, el("p", { class: "sub", style: "margin-top:0.6rem" },
+    `Server disk: ${bytes(fs.used)} used of ${bytes(fs.total)}, ${bytes(fs.free)} free. `,
+    "Buckets take more on disk than their size because each is a small file in a 4 KiB block.")];
+}
+
+function recentTable(s) {
+  const rows = s.recent.map(v => [
+    time(v.published),
+    el("span", { class: "mono" }, v.repo),
+    el("span", { class: "mono", title: v.sha256 }, v.sha256.slice(0, 12)),
+    bytes(v.size),
+    v.update == null ? el("span", { class: "muted" }, v.via === "raw" ? "whole" : "–")
+      : el("span", {}, bytes(v.update), el("span", { class: "muted" }, " " + v.via)),
+    v.reason ? (v.reason === "empty" ? el("span", { class: "muted" }, "empty database")
+                                    : pill("critical", v.reason)) : "",
+  ]);
+  return el("div", { class: "scroll" }, table(["Published", "Repository", "Version (sha256)", { label: "Size", num: true },
+    { label: "Update from previous", num: true }, ""], rows));
+}
+
+function details(s) {
+  const upd = s.units["pacdelta-update.service"] || {}, train = s.units["pacdelta-train.service"] || {};
+  const runLine = u => u.ExecMainStartTimestamp
+    ? [time(u.ExecMainStartTimestamp), u.ExecMainExitTimestamp ? `, took ${dur(u.ExecMainExitTimestamp - u.ExecMainStartTimestamp)}, ` : ", ",
+       pill(u.Result === "success" ? "good" : u.ActiveState === "activating" ? "idle" : "critical",
+         u.ActiveState === "activating" ? "running" : u.Result || "unknown")]
+    : ["no run since the server booted"];
+  const st = s.settings;
+  const items = [
+    ["Update runs", [...runLine(upd), upd.next ? el("span", { class: "muted" }, ` · next ${ago(upd.next)}`) : ""]],
+    ["Training + gc (weekly)", [...runLine(train), train.next ? el("span", { class: "muted" }, ` · next ${ago(train.next)}`) : ""]],
+    ["Upstream", s.mirror ? el("span", { class: "mono" }, s.mirror) : "not checked"],
+    ["Dictionary", [el("span", { class: "mono" }, s.dict.id || "–"), s.dict.time ? el("span", { class: "muted" }, ` · trained ${abs(s.dict.time)}`) : ""]],
+    ["Hot list", [el("span", { class: "mono" }, s.hot.id || "–"), s.hot.time ? el("span", { class: "muted" }, ` · trained ${abs(s.hot.time)}`) : ""]],
+    ["Settings", `patches from the last ${st.patch_versions} versions · hot list from ${st.hot_days} days · ${st.families ? "package families" : "no families"}`],
+    ["Server", `pacdelta ${s.pacdelta} · ${s.arch}`],
+  ];
+  return el("dl", { class: "details" }, items.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
+}
+
+function render(s) {
+  data = s;
+  hideTip();
+  document.getElementById("subtitle").replaceChildren(
+    "Delta updates for pacman's sync databases · status from ", time(s.generated),
+    " · ", el("a", { href: "https://delta.archpkg.org/" }, "browse the store"));
+  const app = document.getElementById("app");
+  app.replaceChildren(
+    banner(s),
+    tiles(s),
+    el("h2", {}, "Repositories"),
+    el("p", { class: "sub" }, "Last update: what a client on the previous version downloads, as a patch or as new buckets. Versions are counted by upstream modification time."),
+    repoTable(s),
+    el("h2", {}, "Versions published per day"),
+    el("p", { class: "sub" }, "Last 30 days (UTC), one bar per day."),
+    versionsChart(s),
+    el("h2", {}, "Download per day, following every version"),
+    el("p", { class: "sub" }, "What a client that updates after every new version downloads (patches where known, otherwise buckets), compared with downloading the whole databases."),
+    downloadChart(s),
+    el("h2", {}, "Storage"),
+    el("p", { class: "sub" }, "Disk use of the store by directory."),
+    ...storageSection(s),
+    el("h2", {}, "Recent versions"),
+    recentTable(s),
+    el("h2", {}, "Server"),
+    details(s),
+  );
+  app.classList.remove("loading");
+}
+
+async function load() {
+  const app = document.getElementById("app");
+  if (data) app.classList.add("loading");   // keep the previous render while refetching
+  try {
+    const r = await fetch("status.json", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const s = await r.json();
+    if (!data || s.generated !== data.generated) render(s);
+  } catch (e) {
+    if (!data) app.replaceChildren(el("p", { class: "error" }, "Could not load status.json: " + e.message));
+  } finally {
+    app.classList.remove("loading");
+  }
+}
+
+function tick() {
+  document.querySelectorAll("[data-ago]").forEach(n => { const t = +n.dataset.ago; if (t) n.firstChild.textContent = ago(t); });
+}
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => document.querySelectorAll(".card").forEach(c => c._draw && c._draw()), 120);
+});
+load();
+setInterval(load, 60 * 1000);
+setInterval(tick, 20 * 1000);
+</script>
+</body>
+</html>
