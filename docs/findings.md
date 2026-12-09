@@ -83,7 +83,14 @@ archives of `extra`, one version apart:
 
 The server publishes patches to the current version from each of the last 48
 versions (level 19 from the previous one, level 9 for the rest), skipping any
-patch larger than what the bucket path would cost. Only patches to the
+patch larger than what the bucket path would cost.
+
+Update (2026-12-09): measured again on the public server, the level-19 patch
+took ~10 s and saved only ~2 KiB over level 9 (4.5 vs 6.5 KiB; level 17 was
+pathological at ~87 KiB), and patches from more than ~10 versions back saved
+at most 1.5-3x over buckets. Now: 12 versions, all at level 9, and the
+normalized archives are cached (`<sha>.tar.zst`, normalizing took ~0.5 s per
+version), so an `extra` update costs a few seconds instead of a minute. Only patches to the
 current version are kept: keeping all of them would grow by ~250 MB/day.
 
 Hourly replay (Dec 1–4, 88 repository updates) with patches:

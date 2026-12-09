@@ -154,6 +154,28 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.local(), NEW.read_bytes())
         self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_123)
 
+    def test_patches_reuse_cached_normalized_archives(self):
+        mid = self.tmp / "mid.db"
+        mid.write_bytes(reown(OLD.read_bytes(), b"someone".ljust(80, b"\0")))
+        self.publish(OLD, mtime=1_700_000_000)
+        history = self.out / ".pacdelta" / "history" / "core"
+        cached = history / f"{db.sha256(OLD.read_bytes())[:16]}.tar.zst"
+        self.assertTrue(cached.exists())
+        cached.write_bytes(b"garbage")  # a broken cache is rebuilt from the database
+        self.publish(mid, mtime=1_700_000_100)
+        self.assertNotEqual(cached.read_bytes(), b"garbage")
+        server.main(["config", str(self.out), "--set", "patch_versions=1"])
+        self.publish(NEW, mtime=1_700_000_200)
+        self.assertFalse(cached.exists())  # pruned with its database
+        self.assertEqual(len(list(history.glob("*.tar.zst"))), len(list(history.glob("*.db"))))
+        for path in (OLD, mid):
+            shutil.copy(path, self.dbpath / "core.db")
+            c = self.client()
+            index, _ = c.fetch_index()
+            result = c.sync_repo("core", index)
+            self.assertEqual(result.status, "patch" if path == mid else "delta")
+            self.assertEqual(self.local(), NEW.read_bytes())
+
     def test_archive_log_and_bulk_import(self):
         staged = self.tmp / "staging" / "core.db"
         staged.parent.mkdir()

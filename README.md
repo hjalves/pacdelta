@@ -66,10 +66,10 @@ the client downloads once and caches.
 
 ### Patches
 
-For each of the last 48 versions of a database, the server publishes a zstd
-patch (`--patch-from`) to the current version, between the uncompressed
-archives with the owner fields cleared. A client one version behind
-downloads ~10 KiB for `extra` in a single request, instead of a ~70 KiB
+For each of the last 12 versions of a database (`patch_versions`), the
+server publishes a zstd patch (`--patch-from`, level 9) to the current
+version, between the uncompressed archives with the owner fields cleared. A
+client one version behind downloads ~6 KiB for `extra` in a single request, instead of a ~70 KiB
 manifest plus a few dozen buckets. Patches are only kept to the current
 version; a client without one (too old, or a version the server never saw)
 falls back to the buckets.

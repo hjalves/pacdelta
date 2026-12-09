@@ -67,10 +67,12 @@ DEFAULT_SETTINGS = {
     "families": True,  # also cut where the name prefix changes
     "hot_min": 2,  # bases that changed on >= hot_min distinct days ...
     "hot_days": 28,  # ... within the last hot_days days get their own chunk (hot_min=0: off)
-    "patch_versions": 48,  # publish patches from this many previous versions (0: off)
+    "patch_versions": 12,  # publish patches from this many previous versions (0: off)
 }
-PATCH_LEVEL_LATEST = 19  # patch from the previous version: what hourly clients use
-PATCH_LEVEL_OLDER = 9  # patches from older versions: ~25% larger, ~40x faster to make
+# zstd level of patches. Measured on extra (2026-12): level 9 takes 0.4 s per
+# patch; 19 saves ~2 KiB (6.5 -> 4.5 KiB) for 10 s; 17 is pathological (~87 KiB).
+PATCH_LEVEL = 9
+NORM_LEVEL = 1  # private copies of normalized archives: fast to write and read
 
 
 def log(msg: str) -> None:
@@ -147,6 +149,21 @@ class Store:
 
     def history_db(self, repo: str, digest: str) -> Path:
         return self.private / "history" / repo / f"{digest[:16]}.db"
+
+    def history_norm(self, repo: str, digest: str) -> Path:
+        """The normalized archive of a history_db(), cached: normalizing takes ~0.5 s for extra."""
+        return self.private / "history" / repo / f"{digest[:16]}.tar.zst"
+
+    def normalized(self, repo: str, digest: str) -> bytes:
+        """The normalized archive of a remembered version (from the cache, or made and cached)."""
+        cached = self.history_norm(repo, digest)
+        try:
+            return zstd.decompress(cached.read_bytes())
+        except OSError, zstd.ZstdError:
+            pass
+        norm = normalize(gzip_decompress(self.history_db(repo, digest).read_bytes()))
+        write_atomic(cached, zstd.compress(norm, NORM_LEVEL))
+        return norm
 
     @property
     def hot_bases(self) -> frozenset[bytes]:
@@ -441,7 +458,7 @@ class Store:
         previous = [v for v in rs["versions"] if v["sha256"] != manifest.sha256]
         written = skipped = total = 0
         new_norm = normalize(tar) if make else b""
-        for age, version in enumerate(reversed(previous[-keep:] if make else []), start=1):
+        for version in reversed(previous[-keep:] if make else []):
             old_path = self.history_db(repo, version["sha256"])
             if not old_path.exists():
                 continue
@@ -454,9 +471,8 @@ class Store:
                 last_modified=manifest.last_modified,
                 window_log=0,
             )
-            level = PATCH_LEVEL_LATEST if age == 1 else PATCH_LEVEL_OLDER
             try:
-                data = make_patch(normalize(gzip_decompress(old_path.read_bytes())), new_norm, header, level)
+                data = make_patch(self.normalized(repo, version["sha256"]), new_norm, header, PATCH_LEVEL)
             except (PatchError, OSError, EOFError) as e:
                 log(f"{repo}: no patch from {version['sha256'][:12]}: {e}")
                 continue
@@ -476,9 +492,12 @@ class Store:
                 path.unlink(missing_ok=True)
 
         write_atomic(self.history_db(repo, manifest.sha256), raw)
+        if make:
+            write_atomic(self.history_norm(repo, manifest.sha256), zstd.compress(new_norm, NORM_LEVEL))
         rs["versions"] = previous + [{"sha256": manifest.sha256, "manifest": manifest_id}]
         for old in rs["versions"][:-keep]:
             self.history_db(repo, old["sha256"]).unlink(missing_ok=True)
+            self.history_norm(repo, old["sha256"]).unlink(missing_ok=True)
         rs["versions"] = rs["versions"][-keep:]
 
     def republish(self) -> None:
