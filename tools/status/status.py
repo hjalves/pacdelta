@@ -40,7 +40,16 @@ from pathlib import Path
 
 from pacdelta import __version__
 from pacdelta.db import UnsupportedDatabase, gzip_decompress, parse_bucket, split_tar
-from pacdelta.manifest import FormatError, Manifest, dict_path, manifest_path, object_path, patch_path
+from pacdelta.manifest import (
+    FormatError,
+    Manifest,
+    decode_hot,
+    dict_path,
+    hot_path,
+    manifest_path,
+    object_path,
+    patch_path,
+)
 
 DAY = 86400
 DAYS = 30  # days of daily activity on the page
@@ -379,6 +388,69 @@ def write_manifest_views(root: Path, out: Path, costs: Costs, status: dict) -> N
             path.unlink(missing_ok=True)
 
 
+def hot_view(root: Path, state: dict, now: int, train_next: int | None) -> dict:
+    """The published hot list, and how each base fares under the training rule today.
+
+    Rows: the bases in the list plus those that would join it if it were
+    trained now (changed on >= hot_min distinct days in the last hot_days).
+    """
+    settings = state.get("settings", {})
+    hot_min, hot_days = settings.get("hot_min", 0), settings.get("hot_days", 28)
+    hot_id = state.get("hot")
+    listed: frozenset[bytes] = frozenset()
+    trained = None
+    if hot_id:
+        path = root / hot_path(hot_id)
+        try:
+            listed = decode_hot(hot_id, path.read_bytes())
+            trained = int(path.stat().st_mtime)
+        except OSError, FormatError:
+            pass
+    since = now - hot_days * DAY
+    stats: dict[str, dict] = {}
+    for repo, rs in sorted(state.get("repos", {}).items()):
+        for change in rs.get("changes", []):
+            if change["time"] <= since:
+                continue
+            for base in change["bases"]:
+                st = stats.setdefault(base, {"repos": set(), "days": set(), "changes": 0, "last": 0})
+                st["repos"].add(repo)
+                st["days"].add(change["time"] // DAY)
+                st["changes"] += 1
+                st["last"] = max(st["last"], change["time"])
+    names = {b.decode(errors="surrogateescape") for b in listed}
+    if hot_min > 0:
+        names |= {b for b, st in stats.items() if len(st["days"]) >= hot_min}
+    rows = []
+    for base in sorted(names):
+        st = stats.get(base)
+        days = len(st["days"]) if st else 0
+        # [base, repos, days changed, changes, last change, in the list, in it if trained now]
+        rows.append(
+            [
+                base,
+                sorted(st["repos"]) if st else [],
+                days,
+                st["changes"] if st else 0,
+                st["last"] if st else None,
+                base.encode(errors="surrogateescape") in listed,
+                hot_min > 0 and days >= hot_min,
+            ]
+        )
+    rows.sort(key=lambda r: (-r[2], -r[3], r[0]))
+    return {
+        "format": 1,
+        "generated": now,
+        "id": hot_id,
+        "trained": trained,
+        "next_training": train_next,
+        "hot_min": hot_min,
+        "hot_days": hot_days,
+        "listed": len(listed),
+        "bases": rows,
+    }
+
+
 def recent(versions: list[dict], now: int) -> list[dict]:
     """Versions published in the last RECENT_HOURS (at least RECENT_MIN), newest first."""
     since = now - RECENT_HOURS * 3600
@@ -472,6 +544,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     # before status.json, so every manifest the page links to exists
     write_manifest_views(args.store, args.out, costs, status)
+    train = (status["units"].get("pacdelta-train.service") or {}).get("next")
+    hot = hot_view(args.store, read_json(args.store / ".pacdelta" / "state.json"), status["generated"], train)
+    write_atomic(args.out / "hot.json", (json.dumps(hot, separators=(",", ":")) + "\n").encode())
     write_atomic(args.out / "status.json", (json.dumps(status, separators=(",", ":")) + "\n").encode())
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(cache_path, json.dumps(cache, separators=(",", ":")).encode())

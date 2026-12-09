@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hot list · pacdelta status</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="archpkg-logo-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<style>
+.crumbs { font-size: 0.9rem; margin: 0 0 0.75rem; }
+.filter { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+.filter input[type=search], .filter select { font: inherit; font-size: 0.92rem; padding: 0.35rem 0.6rem; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); }
+.filter input[type=search] { min-width: min(22rem, 100%); }
+td.repos { font-size: 0.85em; color: var(--muted); }
+.days { display: inline-flex; align-items: center; gap: 0.5rem; }
+.days .bar { display: inline-block; height: 0.55rem; border-radius: 0 4px 4px 0; background: var(--s1); min-width: 2px; }
+.days .track { display: inline-block; width: 5rem; }
+.note { color: var(--muted); }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="favicon.svg" alt="" width="22" height="22"> pacdelta status</a>
+    <nav>
+      <a href="https://delta.archpkg.org/">Delta store</a>
+      <a href="https://archpkg.org/">About</a>
+      <a href="https://github.com/hjalves/pacdelta">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <p class="crumbs"><a href="./">← Status</a></p>
+  <div id="app"><p class="sub">Loading…</p></div>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+</main>
+<footer>
+  <div class="wrap">
+    <a href="https://archpkg.org/">archpkg.org</a> ·
+    <a href="https://github.com/hjalves/pacdelta#bucket-layout">bucket layout</a> ·
+    not affiliated with Arch Linux
+  </div>
+</footer>
+<script>
+"use strict";
+const STORE = "https://delta.archpkg.org/";
+const PAGE = 200;  // rows shown at a time
+
+const nf = new Intl.NumberFormat("en");
+function num(n) { return n == null ? "–" : nf.format(n); }
+function bytes(n) {
+  if (n == null) return "–";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + " " + units[i];
+}
+function abs(t) {
+  return t ? new Date(t * 1000).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
+}
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) if (c != null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return node;
+}
+function table(headers, rows) {
+  return el("table", {},
+    el("thead", {}, el("tr", {}, headers.map(h => el("th", { class: h.num ? "num" : null }, h.label ?? h)))),
+    el("tbody", {}, rows));
+}
+
+
+function summary(h) {
+  const joins = h.bases.filter(b => !b[5] && b[6]).length, leaves = h.bases.filter(b => b[5] && !b[6]).length;
+  const items = [
+    ["Rule", `a package base that changed on at least ${h.hot_min} different days in the last ${h.hot_days} days`],
+    ["In the list", `${num(h.listed)} package bases`],
+    ["Published", h.id ? [el("a", { class: "mono", href: `${STORE}hot/${h.id}.zst` }, h.id), h.trained ? ` · trained ${abs(h.trained)}` : ""] : "none"],
+    ["Next training", h.next_training ? abs(h.next_training) : "–"],
+    ["If trained now", `${num(joins)} would join, ${num(leaves)} would leave`],
+  ];
+  return el("dl", { class: "details" }, items.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
+}
+
+function statusText(b) {
+  if (b[5] && b[6]) return "in the list";
+  if (b[5]) return el("span", { class: "note" }, "in the list, leaves at the next training");
+  return el("span", { class: "note" }, "joins at the next training");
+}
+
+function row(h, b) {
+  const [base, repos, days, changes, last] = b;
+  const width = Math.round(100 * days / h.hot_days);
+  return el("tr", {},
+    el("td", { class: "mono" }, base),
+    el("td", { class: "repos" }, repos.join(", ") || "–"),
+    el("td", {}, el("span", { class: "days", title: `changed on ${days} of the last ${h.hot_days} days` },
+      el("span", { class: "track" }, el("span", { class: "bar", style: `width:${width}%` })), `${days}`)),
+    el("td", { class: "num" }, num(changes)),
+    el("td", {}, last ? abs(last) : "–"),
+    el("td", {}, statusText(b)));
+}
+
+function listing(h) {
+  const input = el("input", { type: "search", placeholder: "Filter by package base or repository", "aria-label": "Filter package bases" });
+  const which = el("select", { "aria-label": "Show" },
+    el("option", { value: "all" }, "all"),
+    el("option", { value: "listed" }, "in the list"),
+    el("option", { value: "joins" }, "joining at the next training"),
+    el("option", { value: "leaves" }, "leaving at the next training"));
+  const tbody = el("tbody", {});
+  const more = el("button", { class: "toggle", type: "button" });
+  const count = el("span", { class: "sub", style: "margin:0" });
+  let shown = PAGE;
+  const keep = {
+    all: () => true, listed: b => b[5], joins: b => !b[5] && b[6], leaves: b => b[5] && !b[6],
+  };
+  const indexed = h.bases.map(b => [b, (b[0] + " " + b[1].join(" ")).toLowerCase()]);
+  const draw = () => {
+    const q = input.value.trim().toLowerCase();
+    const rows = indexed.filter(([b, text]) => keep[which.value](b) && (!q || text.includes(q)));
+    tbody.replaceChildren(...rows.slice(0, shown).map(([b]) => row(h, b)));
+    count.textContent = `${num(rows.length)} of ${num(h.bases.length)} package bases`;
+    more.hidden = rows.length <= shown;
+    more.textContent = `Show ${num(Math.min(PAGE * 5, rows.length - shown))} more`;
+  };
+  input.addEventListener("input", () => { shown = PAGE; draw(); });
+  which.addEventListener("change", () => { shown = PAGE; draw(); });
+  more.addEventListener("click", () => { shown += PAGE * 5; draw(); });
+  draw();
+  const t = table(["Package base", "Repository", `Days changed (of ${h.hot_days})`, { label: "Updates", num: true }, "Last change", "Status"], []);
+  t.querySelector("tbody").replaceWith(tbody);
+  return [el("div", { class: "filter" }, input, el("label", { class: "sub", style: "margin:0" }, "Show ", which), count),
+    el("div", { class: "scroll" }, t), more];
+}
+
+function render(h) {
+  document.getElementById("app").replaceChildren(
+    el("h1", {}, "Hot list"),
+    el("p", { class: "sub" },
+      "Package bases that are updated often get a bucket of their own, so their updates don't make clients download the packages next to them again. ",
+      "The server retrains the list weekly from its own update history; clients cache it. ",
+      "Days and updates below count the last ", String(h.hot_days), " days as of now."),
+    summary(h),
+    el("h2", {}, "Package bases"),
+    el("p", { class: "sub" }, "The bases in the list, and those that would join it if it were trained now. Most changed first."),
+    ...listing(h),
+  );
+}
+
+async function main() {
+  const app = document.getElementById("app");
+  try {
+    const r = await fetch("hot.json");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (e) {
+    app.replaceChildren(el("p", { class: "error" }, "Could not load the hot list: " + e.message));
+  }
+}
+main();
+</script>
+</body>
+</html>

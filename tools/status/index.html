@@ -396,7 +396,8 @@ function details(s) {
     ["Training + gc (weekly)", [...runLine(train), train.next ? el("span", { class: "muted" }, ` · next ${ago(train.next)}`) : ""]],
     ["Upstream", s.mirror ? el("span", { class: "mono" }, s.mirror) : "not checked"],
     ["Dictionary", [el("span", { class: "mono" }, s.dict.id || "–"), s.dict.time ? el("span", { class: "muted" }, ` · trained ${abs(s.dict.time)}`) : ""]],
-    ["Hot list", [el("span", { class: "mono" }, s.hot.id || "–"), s.hot.time ? el("span", { class: "muted" }, ` · trained ${abs(s.hot.time)}`) : ""]],
+    ["Hot list", [s.hot.id ? el("a", { class: "mono", href: "hot.html", title: "See the package bases in the hot list" }, s.hot.id) : "–",
+      s.hot.time ? el("span", { class: "muted" }, ` · trained ${abs(s.hot.time)}`) : ""]],
     ["Settings", `patches from the last ${st.patch_versions} versions · hot list from ${st.hot_days} days · ${st.families ? "package families" : "no families"}`],
     ["Server", `pacdelta ${s.pacdelta} · ${s.arch}`],
   ];
