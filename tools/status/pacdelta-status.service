@@ -10,7 +10,7 @@ User=pacdelta
 Group=pacdelta
 # Reads the store without locking it; --mirror compares Last-Modified upstream
 # (same mirror as pacdelta-update.service).
-ExecStart=/opt/pacdelta/bin/python /opt/pacdelta/tools/status/status.py /srv/www/pacdelta /srv/www/delta-status --cache /var/lib/pacdelta-status/cache.json --mirror https://ftp.rnl.tecnico.ulisboa.pt/pub/archlinux/$$repo/os/$$arch
+ExecStart=/opt/pacdelta/bin/python /opt/pacdelta/tools/status/status.py /srv/www/pacdelta /srv/www/delta-status --cache /var/lib/pacdelta-status/cache.json --mirror https://frankfurt.mirror.pkgbuild.com/$$repo/os/$$arch
 StateDirectory=pacdelta-status
 Nice=15
 IOSchedulingClass=idle
