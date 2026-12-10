@@ -1,7 +1,7 @@
 # Slack notifications
 
 `pacdelta-slack.py` posts every newly published version to a Slack incoming
-webhook: the repository, the packages updated, added and removed since the
+webhook: the repository, the packages updated, added and removed (with versions) since the
 previous version, the database and patch sizes, and a link to the version's
 manifest on the status page. It runs after each update
 (`ExecStartPost` in the `slack.conf` drop-in) and remembers what it posted in

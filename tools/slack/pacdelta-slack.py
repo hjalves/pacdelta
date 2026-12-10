@@ -94,7 +94,7 @@ def message(store: Path, repo: str, entry: dict, previous: dict | None, status_u
     if new is not None and old is not None:
         updated = [f"{n} {old[n]} → {new[n]}" for n in sorted(new) if n in old and old[n] != new[n]]
         added = [f"{n} {new[n]}" for n in sorted(new) if n not in old]
-        removed = [n for n in sorted(old) if n not in new]
+        removed = [f"{n} {old[n]}" for n in sorted(old) if n not in new]
         if updated:
             lines.append(f"• {len(updated)} updated: {listing(updated)}")
         if added:
