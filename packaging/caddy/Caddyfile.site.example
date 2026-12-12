@@ -1,0 +1,16 @@
+# Caddy sites for the pacdelta landing page, as run for pacdelta.archpkg.org.
+# The page is static; its server status table reads index.json from the delta
+# store (CORS is allowed there, see Caddyfile.example). The page used to live
+# at the archpkg.org root, which now only redirects here.
+
+pacdelta.archpkg.org {
+	root * /srv/www/pacdelta-site
+	encode zstd gzip
+	file_server
+}
+
+# Old address. A temporary (302) redirect, so browsers don't cache it and the
+# root domain can serve something else later.
+archpkg.org, www.archpkg.org {
+	redir https://pacdelta.archpkg.org{uri} 302
+}
