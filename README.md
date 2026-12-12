@@ -260,6 +260,9 @@ and an addition of the same name.
     pacdelta diff extra -o - | jq '.added | keys'        # uncompressed, to stdout
     pacdelta diff extra --since 2026-12-01 --dir diffs   # one file per version: diffs/<day>/<time>.extra.x86_64.db.diff.json.zst
 
+delta.archpkg.org publishes these for every version of every repository since
+2026-01-01, at <https://delta.archpkg.org/diffs/> (`tools/diffs`).
+
 `--from` and `--to` pick the versions current at those times. Files are
 named after the newer version's Last-Modified (UTC) and get it as their
 modification time; existing ones are skipped unless `--force`. Only the

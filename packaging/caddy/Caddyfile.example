@@ -1,7 +1,7 @@
 # Caddy site for a pacdelta server, as run for delta.archpkg.org.
 # The store is published by pacdelta-server into /srv/www/pacdelta. The listing
 # template (browse ...) is optional; plain `file_server browse` works too.
-# Usage statistics from the access log: tools/stats.
+# Usage statistics from the access log: tools/stats. Package diffs: tools/diffs.
 
 delta.archpkg.org {
 	root * /srv/www/pacdelta
@@ -50,6 +50,14 @@ Disallow: /
 	header /history/* Cache-Control "no-cache"
 	@immutable path_regexp ^/(manifests|objects|dicts|hot|patches|raw)/.+[^/]$
 	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	# Package diffs (tools/diffs) live outside the store, in /srv/www/diffs.
+	# Day listings change on updates; a diff never changes once written.
+	root /diffs/* /srv/www
+	header /diffs/* Cache-Control "no-cache"
+	@difffile path_regexp ^/diffs/.+\.zst$
+	header @difffile Cache-Control "public, max-age=86400"
+	redir /diffs /diffs/
 
 	file_server {
 		browse /etc/caddy/templates/pacdelta-browse.html
