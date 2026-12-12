@@ -25,6 +25,8 @@ Backfill (a few seconds per day of `extra`):
     install -d -o pacdelta -g pacdelta /var/cache/pacdelta-diffs
     runuser -u pacdelta -- nice /opt/pacdelta/tools/diffs/pacdelta-diffs.sh 2026-01-01
 
-Serve `/diffs/` with a listing; see `packaging/caddy/Caddyfile.example`.
+Serve `/diffs/` with a listing; see `packaging/caddy/Caddyfile.example`
+(`root /diffs/* /srv/www`). The listing template includes the theme from
+`/.index/`, so with it: `ln -s pacdelta/.index /srv/www/.index`.
 `PACDELTA_STORE`, `PACDELTA_DIFFS`, `PACDELTA_DIFFS_CACHE` and `PACDELTA`
 override the paths.
