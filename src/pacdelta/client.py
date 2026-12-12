@@ -739,12 +739,12 @@ def full_descs(client: Client, version: Version) -> tuple[dict[str, diff.Desc], 
     return diff.descs(packages), downloaded, requests
 
 
-def diff_versions(client: Client, old: Version, new: Version) -> tuple[bytes, int, int, int, int]:
-    """archpkgdb-fetcher's diff between two versions (JSON, not compressed).
+def diff_versions(client: Client, repo: str, old: Version, new: Version, fmt: int = 2) -> tuple[bytes, str, int, int]:
+    """The diff between two versions (JSON, not compressed), in format 2 or 1 (see diff.py).
 
     With manifests on both sides, only the buckets that are not in both are
     downloaded: a package in a shared bucket is the same in both versions.
-    Returns (json, added, removed, bytes downloaded, requests).
+    Returns (json, a summary of it, bytes downloaded, requests).
     """
     sizes = {}
     if old.manifest is not None and new.manifest is not None:
@@ -764,14 +764,25 @@ def diff_versions(client: Client, old: Version, new: Version) -> tuple[bytes, in
         old_descs, d1, r1 = full_descs(client, old)
         new_descs, d2, r2 = full_descs(client, new)
         downloaded, requests = d1 + d2, r1 + r2
-    added, removed = diff.changes(old_descs, new_descs)
-    text = diff.render(
-        diff.side(old.time, old.size or sizes.get(old.sha256, 0), old.sha256),
-        diff.side(new.time, new.size or sizes.get(new.sha256, 0), new.sha256),
-        added,
-        removed,
-    )
-    return text, len(added), len(removed), downloaded, requests
+    old_size, new_size = old.size or sizes.get(old.sha256, 0), new.size or sizes.get(new.sha256, 0)
+    if fmt == 1:
+        added, removed = diff.changes(old_descs, new_descs)
+        text = diff.render(
+            diff.side(old.time, old_size, old.sha256), diff.side(new.time, new_size, new.sha256), added, removed
+        )
+        summary = f"{len(added)} added, {len(removed)} removed"
+    else:
+        text = diff.render_v2(
+            repo,
+            ARCH,
+            {"time": old.time, "sha256": old.sha256, "size": old_size},
+            {"time": new.time, "sha256": new.sha256, "size": new_size},
+            old_descs,
+            new_descs,
+        )
+        counts = json.loads(text)["summary"]
+        summary = f"{counts['added']} added, {counts['removed']} removed, {counts['updated']} updated"
+    return text, summary, downloaded, requests
 
 
 def diff_name(repo: str, version: Version) -> str:
@@ -817,7 +828,7 @@ def cmd_diff(args) -> int:
         if str(out) != "-" and out.exists() and not args.force:
             log(f"{out} exists, skipped (--force to replace)")
             continue
-        text, added, removed, downloaded, requests = diff_versions(client, old, new)
+        text, summary, downloaded, requests = diff_versions(client, args.repo, old, new, args.format)
         if str(out) == "-":
             sys.stdout.buffer.write(text)
         else:
@@ -827,7 +838,7 @@ def cmd_diff(args) -> int:
             os.utime(tmp, (new.time, new.time))
             os.replace(tmp, out)
         log(
-            f"{args.repo} {format_time(old.time)} -> {format_time(new.time)}: {added} added, {removed} removed "
+            f"{args.repo} {format_time(old.time)} -> {format_time(new.time)}: {summary} "
             f"({human(downloaded)} in {requests} requests) -> {out}"
         )
     return 0
@@ -934,10 +945,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser(
         "diff",
-        help="package changes between two versions, as pub.archpkg.org's .db.diff.json.zst",
-        description="Write the package changes between two versions of a repository database in the format "
-        "of pub.archpkg.org's <time>.<repo>.<arch>.db.diff.json.zst (archpkgdb-fetcher). By default: the "
-        "latest version against the one before it. Only the buckets the two versions don't share are downloaded.",
+        help="the packages added, removed and updated between two versions",
+        description="Write the packages added, removed and updated between two versions of a repository database "
+        "(JSON, zstd-compressed), named like pub.archpkg.org's <time>.<repo>.<arch>.db.diff.json.zst. By default: "
+        "the latest version against the one before it. Only the buckets the two versions don't share are "
+        "downloaded.",
     )
     p.add_argument("repo")
     p.add_argument("--from", dest="from_", metavar="TIME", help="the older version: the one current at TIME")
@@ -949,6 +961,13 @@ def main(argv: list[str] | None = None) -> int:
         "--dir", type=Path, default=Path("."), help="where --since/--until write <YYYY-MM-DD>/<file> (default: .)"
     )
     p.add_argument("--force", action="store_true", help="replace existing files")
+    p.add_argument(
+        "--format",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="2: by package name, updates with what changed (default); 1: pub.archpkg.org's (archpkgdb-fetcher)",
+    )
     p.add_argument(
         "--dbpath",
         type=Path,

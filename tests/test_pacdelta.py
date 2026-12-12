@@ -179,8 +179,8 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(result.status, "patch" if path == mid else "delta")
             self.assertEqual(self.local(), NEW.read_bytes())
 
-    def reference_diff(self, old: Path, new: Path, old_time: int, new_time: int) -> dict:
-        """The diff as archpkgdb-fetcher computes it: from whole databases, with tarfile."""
+    def reference_diff(self, old: Path, new: Path, old_time: int, new_time: int, fmt: int = 1) -> dict:
+        """The diff from whole databases read with tarfile (format 1: as archpkgdb-fetcher computes it)."""
 
         def read(path: Path) -> dict:
             with tarfile.open(path, "r:gz") as tar:
@@ -190,6 +190,12 @@ class EndToEnd(unittest.TestCase):
                     if m.isfile() and os.path.basename(m.name) == "desc"
                 }
 
+        if fmt == 2:
+            sides = [
+                {"time": t, "sha256": db.sha256(p.read_bytes()), "size": p.stat().st_size}
+                for p, t in ((old, old_time), (new, new_time))
+            ]
+            return __import__("json").loads(diff.render_v2("core", "x86_64", *sides, read(old), read(new)))
         added, removed = diff.changes(read(old), read(new))
         sides = [
             diff.side(t, p.stat().st_size, db.sha256(p.read_bytes())) for p, t in ((old, old_time), (new, new_time))
@@ -203,7 +209,8 @@ class EndToEnd(unittest.TestCase):
         self.publish(mid, mtime=1_700_003_600)
         self.publish(NEW, mtime=1_700_007_200)
         json_ = __import__("json")
-        args = ["diff", "core", "--server", self.server_url, "--cache", str(self.cache), "--dbpath", str(self.dbpath)]
+        base = ["diff", "core", "--server", self.server_url, "--cache", str(self.cache), "--dbpath", str(self.dbpath)]
+        args = [*base, "--format", "1"]
         out = io.TextIOWrapper(io.BytesIO())
         with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
             self.assertEqual(client.main([*args, "-o", "-"]), 0)  # latest against the one before
@@ -240,6 +247,68 @@ class EndToEnd(unittest.TestCase):
             json_.loads(zstd.decompress(target.read_bytes())),
             self.reference_diff(OLD, weird, 1_700_000_000, 1_700_010_800),
         )
+
+    def test_diff_format_2(self):
+        mid = self.tmp / "mid.db"
+        mid.write_bytes(reown(OLD.read_bytes(), OTHER_OWNER))
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(mid, mtime=1_700_003_600)
+        self.publish(NEW, mtime=1_700_007_200)
+        json_ = __import__("json")
+        base = ["diff", "core", "--server", self.server_url, "--cache", str(self.cache), "--dbpath", str(self.dbpath)]
+        out = io.TextIOWrapper(io.BytesIO())
+        with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(client.main([*base, "--from", "2023-11-14T22:13:20", "-o", "-"]), 0)
+        got = json_.loads(out.buffer.getvalue())
+        self.assertEqual(got, self.reference_diff(OLD, NEW, 1_700_000_000, 1_700_007_200, fmt=2))
+        self.assertEqual((got["format"], got["repo"], got["arch"]), (2, "core", "x86_64"))
+        self.assertEqual(got["to"]["time"], "2023-11-15T00:13:20Z")
+        s = got["summary"]
+        self.assertEqual(
+            (s["added"], s["removed"], s["updated"]), tuple(len(got[k]) for k in ("added", "removed", "updated"))
+        )
+        self.assertTrue(got["updated"])
+        name, entry = next(iter(got["updated"].items()))
+        self.assertEqual(list(entry), ["base", "from", "to", "changes", "package"])
+        self.assertNotEqual(entry["from"], entry["to"])
+        self.assertEqual(entry["package"]["version"], entry["to"])
+        self.assertNotIn("name", entry["package"])
+        self.assertNotIn("pgpsig", entry["package"])
+        for package in got["added"].values():
+            self.assertNotIn("pgpsig", package)
+
+    def test_desc_changes(self):
+        old = {
+            "version": "1-1",
+            "sha256sum": "a",
+            "packager": "A",
+            "csize": 10,
+            "depends": ["glibc", "zlib", "zlib"],
+            "license": ["GPL"],
+            "url": "u",
+        }
+        new = {"version": "1-2", "sha256sum": "b", "packager": "B", "csize": 12,
+               "depends": ["zlib", "glibc", "openssl"], "conflicts": ["x"], "url": "u"}  # fmt: skip
+        self.assertEqual(
+            diff.desc_changes(old, new),
+            {
+                "packager": {"from": "A", "to": "B"},
+                "csize": {"from": 10, "to": 12},
+                "depends": {"added": ["openssl"]},  # reordered and deduplicated: not a change
+                "conflicts": {"added": ["x"]},
+                "license": {"removed": ["GPL"]},
+            },
+        )
+        # a rebuild: same version, another file
+        doc = __import__("json").loads(
+            diff.render_v2(
+                "core", "x86_64", {"time": 0, "sha256": "0", "size": 1}, {"time": 1, "sha256": "1", "size": 1},
+                {"p-1-1": {"name": "p", "base": "p", "version": "1-1", "sha256sum": "a", "pgpsig": "x"}},
+                {"p-1-1": {"name": "p", "base": "p", "version": "1-1", "sha256sum": "b", "pgpsig": "y"}},
+            )
+        )  # fmt: skip
+        self.assertEqual(doc["updated"]["p"]["from"], doc["updated"]["p"]["to"])
+        self.assertEqual(doc["updated"]["p"]["changes"], {})
 
     def test_archive_log_and_bulk_import(self):
         staged = self.tmp / "staging" / "core.db"

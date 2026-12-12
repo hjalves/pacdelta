@@ -219,12 +219,41 @@ needed.
 
 ### Package diffs
 
-`pacdelta diff` writes which packages changed between two versions, in the
-format of pub.archpkg.org's `.db.diff.json.zst` files (archpkgdb-fetcher):
-the two databases' Last-Modified, size and sha256, the packages added or
-rebuilt with their full `desc` metadata, and the packages removed (an update
-is a removal and an addition of the same name). The JSON is byte-for-byte
-what archpkgdb-fetcher writes for the same two databases.
+`pacdelta diff` writes which packages were added, removed and updated
+between two versions of a repository database (JSON, zstd-compressed):
+
+```json
+{
+  "format": 2, "repo": "extra", "arch": "x86_64",
+  "from": {"time": "2026-12-04T11:51:10Z", "sha256": "d8036f1e…", "size": 9082870},
+  "to":   {"time": "2026-12-11T10:01:35Z", "sha256": "60bcb2e2…", "size": 9114306},
+  "summary": {"added": 21, "removed": 1, "updated": 1760,
+              "bases": {"added": 20, "removed": 1, "updated": 1086}},
+  "added":   {"cl-dbus": {"base": "cl-dbus", "version": "r110.g8bba6a0-1", "desc": "…", "depends": ["…"], …}},
+  "removed": {"nginx-prometheus-exporter": {"base": "nginx-prometheus-exporter", "version": "1.5.3-1"}},
+  "updated": {
+    "dbc-parser-cpp": {
+      "base": "dbc-parser-cpp", "from": "0.5.0-1", "to": "0.5.0-2",
+      "changes": {"csize": {"from": 133508, "to": 99187}, "isize": {"from": 799774, "to": 247218},
+                  "depends": {"added": ["glibc", "libgcc", "libstdc++"]}},
+      "package": {"base": "dbc-parser-cpp", "version": "0.5.0-2", "sha256sum": "288dd400…", …}
+    }
+  }
+}
+```
+
+Packages are keyed by name. Added and updated packages carry their full
+`desc` metadata (`package`), without the PGP signature, so following the
+diffs keeps every package's metadata complete. `changes` lists the metadata
+that changed besides what changes on every build (version, file name,
+checksum, build date): `from`/`to` for single values, `added`/`removed` for
+lists such as `depends`, `provides` or `license`. An update with the same
+version is a rebuild. The format is described in `src/pacdelta/diff.py`.
+
+`--format 1` writes pub.archpkg.org's `.db.diff.json.zst` format
+(archpkgdb-fetcher) instead, byte-for-byte what archpkgdb-fetcher writes for
+the same two databases: keyed by `name-version`, an update being a removal
+and an addition of the same name.
 
     pacdelta diff extra                                  # the latest version against the one before
     pacdelta diff extra --from 2026-12-11T23:16 --to 2026-12-12T00:18 -o extra.diff.json.zst
