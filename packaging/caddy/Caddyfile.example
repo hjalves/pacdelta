@@ -44,7 +44,7 @@ Disallow: /
 
 	# index.json and history/ change on updates; everything else is immutable
 	# (content-addressed, or named after the versions it converts between).
-	# index.json is readable from web pages too (e.g. the status table on archpkg.org).
+	# index.json is readable from web pages too (e.g. the status table on pacdelta.archpkg.org).
 	header /index.json Cache-Control "no-cache"
 	header /index.json Access-Control-Allow-Origin "*"
 	header /history/* Cache-Control "no-cache"
