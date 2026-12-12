@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime
 import email.utils
 import json
@@ -19,14 +20,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import __version__
+from . import __version__, diff
 from .db import (
+    EmptyDatabase,
     UnsupportedDatabase,
     assemble_tar,
     content_id,
     gzip_compress,
     gzip_decompress,
     make_buckets,
+    parse_bucket,
     sha256,
     split_tar,
 )
@@ -400,18 +403,44 @@ class Client:
             self._local_buckets[key] = found
         return self._local_buckets[key]
 
-    def build(self, manifest_id: str) -> tuple[bytes, Manifest, int, int]:
-        """Rebuild a database from its manifest. Returns (db, manifest, bytes, requests)."""
+    def fetch_manifest(self, manifest_id: str) -> tuple[Manifest, int]:
+        """A manifest and its compressed size."""
         data = fetch(self.url(manifest_path(manifest_id)))
-        manifest = Manifest.from_compressed(manifest_id, data)
-        downloaded, requests = len(data), 1
+        return Manifest.from_compressed(manifest_id, data), len(data)
 
+    def fetch_objects(self, manifest: Manifest, ids: list[str], zdict: zstd.ZstdDict) -> tuple[dict[str, bytes], int]:
+        """Download and check buckets of a manifest. Returns ({id: bucket}, bytes downloaded)."""
+        buckets, downloaded = {}, 0
+        with tempfile.TemporaryDirectory(prefix="pacdelta-") as tmp:
+            files = [(self.url(object_path(manifest.zstd_dict, i)), Path(tmp) / f"{i}.zst") for i in ids]
+            fetch_many(files, self.http2)
+            for object_id, (_, path) in zip(ids, files):
+                compressed = path.read_bytes()
+                downloaded += len(compressed)
+                try:
+                    bucket = zstd.decompress(compressed, zstd_dict=zdict)
+                except zstd.ZstdError as e:
+                    raise FormatError(f"object {object_id} is corrupt: {e}") from e
+                if content_id(bucket) != object_id:
+                    raise FormatError(f"object {object_id} is corrupt")
+                buckets[object_id] = bucket
+        return buckets, downloaded
+
+    def zstd_dict(self, manifest: Manifest) -> tuple[zstd.ZstdDict, int]:
+        """The dictionary of a manifest's buckets (cached). Returns (dict, bytes downloaded)."""
         raw_dict, n = self.cached(dict_path(manifest.zstd_dict))
-        downloaded, requests = downloaded + n, requests + (n > 0)
         if content_id(raw_dict) != manifest.zstd_dict:
             (self.cache / dict_path(manifest.zstd_dict)).unlink(missing_ok=True)
             raise FormatError("dictionary checksum mismatch")
-        zdict = zstd.ZstdDict(raw_dict)
+        return zstd.ZstdDict(raw_dict), n
+
+    def build(self, manifest_id: str) -> tuple[bytes, Manifest, int, int]:
+        """Rebuild a database from its manifest. Returns (db, manifest, bytes, requests)."""
+        manifest, downloaded = self.fetch_manifest(manifest_id)
+        requests = 1
+
+        zdict, n = self.zstd_dict(manifest)
+        downloaded, requests = downloaded + n, requests + (n > 0)
         hot: frozenset[bytes] = frozenset()
         if manifest.hot:
             raw_hot, n = self.cached(hot_path(manifest.hot))
@@ -424,21 +453,9 @@ class Client:
 
         have = self.local_buckets(manifest, hot)
         missing = sorted({i for i in manifest.objects if i not in have})
-        buckets = dict(have)
-        with tempfile.TemporaryDirectory(prefix="pacdelta-") as tmp:
-            files = [(self.url(object_path(manifest.zstd_dict, i)), Path(tmp) / f"{i}.zst") for i in missing]
-            fetch_many(files, self.http2)
-            for object_id, (_, path) in zip(missing, files):
-                compressed = path.read_bytes()
-                downloaded += len(compressed)
-                try:
-                    bucket = zstd.decompress(compressed, zstd_dict=zdict)
-                except zstd.ZstdError as e:
-                    raise FormatError(f"object {object_id} is corrupt: {e}") from e
-                if content_id(bucket) != object_id:
-                    raise FormatError(f"object {object_id} is corrupt")
-                buckets[object_id] = bucket
-        requests += len(missing)
+        fetched, n = self.fetch_objects(manifest, missing, zdict)
+        buckets = {**have, **fetched}
+        downloaded, requests = downloaded + n, requests + len(missing)
 
         tar = assemble_tar((buckets[i] for i in manifest.objects), bytes.fromhex(manifest.owner), manifest.tar_size)
         db = gzip_compress(tar, manifest.gzip_level)
@@ -673,6 +690,149 @@ def cmd_get(args) -> int:
     return 0
 
 
+# --- package diffs -------------------------------------------------------------
+
+
+def month_of(timestamp: int) -> str:
+    return time.strftime("%Y-%m", time.gmtime(timestamp))
+
+
+def load_versions(client: Client, repo: str, since: int | None, until: int | None) -> list[Version]:
+    """The versions from `since` to `until`, plus at least the one before `since` (oldest first)."""
+    months = history_months(client, repo)
+    lo = 0 if since is None else max(0, bisect.bisect_left(months, month_of(since)) - 1)
+    hi = len(months) if until is None else bisect.bisect_right(months, month_of(until))
+    versions = [v for month in months[lo:hi] for v in history_month(client, repo, month)]
+    # the month before may have no version at all: look further back
+    while lo > 0 and since is not None and not any(v.time < since for v in versions):
+        lo -= 1
+        versions += history_month(client, repo, months[lo])
+    return sorted(versions, key=lambda v: v.time)
+
+
+def versions_until(client: Client, repo: str, at: int | None, count: int) -> list[Version]:
+    """The last `count` versions published at or before `at` (default: now), oldest first."""
+    months = history_months(client, repo)
+    if at is not None:
+        months = months[: bisect.bisect_right(months, month_of(at))]
+    found: list[Version] = []
+    for month in reversed(months):
+        found = [v for v in history_month(client, repo, month) if at is None or v.time <= at] + found
+        if len(found) >= count:
+            break
+    return sorted(found, key=lambda v: v.time)[-count:]
+
+
+def full_descs(client: Client, version: Version) -> tuple[dict[str, diff.Desc], int, int]:
+    """Every package of a version. Returns (descs, bytes downloaded, requests)."""
+    if version.manifest is not None:
+        db, _, downloaded, requests = client.build(version.manifest)
+    elif version.raw is not None:
+        db = fetch(client.url(version.raw))
+        downloaded, requests = len(db), 1
+    else:
+        raise FormatError(f"{format_time(version.time)}: neither a manifest nor the whole file")
+    try:
+        packages = split_tar(gzip_decompress(db)).packages
+    except EmptyDatabase:
+        packages = []
+    return diff.descs(packages), downloaded, requests
+
+
+def diff_versions(client: Client, old: Version, new: Version) -> tuple[bytes, int, int, int, int]:
+    """archpkgdb-fetcher's diff between two versions (JSON, not compressed).
+
+    With manifests on both sides, only the buckets that are not in both are
+    downloaded: a package in a shared bucket is the same in both versions.
+    Returns (json, added, removed, bytes downloaded, requests).
+    """
+    sizes = {}
+    if old.manifest is not None and new.manifest is not None:
+        m_old, n_old = client.fetch_manifest(old.manifest)
+        m_new, n_new = client.fetch_manifest(new.manifest)
+        sizes = {old.sha256: m_old.size, new.sha256: m_new.size}
+        downloaded, requests = n_old + n_new, 2
+        found = []
+        for manifest, other in ((m_old, m_new), (m_new, m_old)):
+            ids = sorted(set(manifest.objects) - set(other.objects))
+            zdict, n = client.zstd_dict(manifest)
+            buckets, m = client.fetch_objects(manifest, ids, zdict)
+            downloaded, requests = downloaded + n + m, requests + (n > 0) + len(ids)
+            found.append(diff.descs(p for b in buckets.values() for p in parse_bucket(b)))
+        old_descs, new_descs = found
+    else:
+        old_descs, d1, r1 = full_descs(client, old)
+        new_descs, d2, r2 = full_descs(client, new)
+        downloaded, requests = d1 + d2, r1 + r2
+    added, removed = diff.changes(old_descs, new_descs)
+    text = diff.render(
+        diff.side(old.time, old.size or sizes.get(old.sha256, 0), old.sha256),
+        diff.side(new.time, new.size or sizes.get(new.sha256, 0), new.sha256),
+        added,
+        removed,
+    )
+    return text, len(added), len(removed), downloaded, requests
+
+
+def diff_name(repo: str, version: Version) -> str:
+    """pub.archpkg.org's file name, after the version's Last-Modified (UTC)."""
+    return f"{time.strftime('%Y%m%d-%H%M', time.gmtime(version.time))}.{repo}.{ARCH}.db.diff.json.zst"
+
+
+def cmd_diff(args) -> int:
+    client = Client(args.server, args.dbpath, None, args.cache)
+    client.fetch_index()  # also tells whether the server speaks HTTP/2
+    if args.since or args.until:
+        if args.from_ or args.to or args.output:
+            raise SystemExit("error: --since/--until write one file per version to --dir; not with --from, --to, -o")
+        since = parse_time(args.since) if args.since else None
+        until = parse_time(args.until) if args.until else None
+        versions = load_versions(client, args.repo, since, until)
+        pairs = [
+            (versions[i - 1], v)
+            for i, v in enumerate(versions)
+            if i and (since is None or v.time >= since) and (until is None or v.time <= until)
+        ]
+    else:
+        to = parse_time(args.to) if args.to else None
+        if args.from_:
+            old = version_at(client, args.repo, parse_time(args.from_))
+            new = (versions_until(client, args.repo, to, 1) or [None])[-1]
+            if new is None or old.time >= new.time:
+                raise SystemExit("error: the --from version must be older than the --to one")
+        else:
+            versions = versions_until(client, args.repo, to, 2)
+            if len(versions) < 2:
+                raise SystemExit(f"error: {args.repo} has no version before the one at that time")
+            old, new = versions
+        pairs = [(old, new)]
+
+    single = not (args.since or args.until)
+    for old, new in pairs:
+        if single:
+            out = args.output or Path(diff_name(args.repo, new))
+        else:
+            day = time.strftime("%Y-%m-%d", time.gmtime(new.time))
+            out = args.dir / day / diff_name(args.repo, new)
+        if str(out) != "-" and out.exists() and not args.force:
+            log(f"{out} exists, skipped (--force to replace)")
+            continue
+        text, added, removed, downloaded, requests = diff_versions(client, old, new)
+        if str(out) == "-":
+            sys.stdout.buffer.write(text)
+        else:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(f".{out.name}.tmp")
+            tmp.write_bytes(diff.compress(text))
+            os.utime(tmp, (new.time, new.time))
+            os.replace(tmp, out)
+        log(
+            f"{args.repo} {format_time(old.time)} -> {format_time(new.time)}: {added} added, {removed} removed "
+            f"({human(downloaded)} in {requests} requests) -> {out}"
+        )
+    return 0
+
+
 def cmd_repos(args) -> int:
     index, _ = Client(args.server, DEFAULT_DBPATH, None).fetch_index()
     for repo in sorted(index.repos):
@@ -771,6 +931,35 @@ def main(argv: list[str] | None = None) -> int:
         "--server", default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER), help="pacdelta server base URL"
     )
     p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser(
+        "diff",
+        help="package changes between two versions, as pub.archpkg.org's .db.diff.json.zst",
+        description="Write the package changes between two versions of a repository database in the format "
+        "of pub.archpkg.org's <time>.<repo>.<arch>.db.diff.json.zst (archpkgdb-fetcher). By default: the "
+        "latest version against the one before it. Only the buckets the two versions don't share are downloaded.",
+    )
+    p.add_argument("repo")
+    p.add_argument("--from", dest="from_", metavar="TIME", help="the older version: the one current at TIME")
+    p.add_argument("--to", metavar="TIME", help="the newer version (default: the latest)")
+    p.add_argument("-o", "--output", type=Path, help="output file, - for uncompressed JSON on stdout")
+    p.add_argument("--since", metavar="TIME", help="one file per version from TIME (each against the one before)")
+    p.add_argument("--until", metavar="TIME", help="... until TIME")
+    p.add_argument(
+        "--dir", type=Path, default=Path("."), help="where --since/--until write <YYYY-MM-DD>/<file> (default: .)"
+    )
+    p.add_argument("--force", action="store_true", help="replace existing files")
+    p.add_argument(
+        "--dbpath",
+        type=Path,
+        default=DEFAULT_DBPATH,
+        help="local databases to reuse buckets from (read only; default: %(default)s)",
+    )
+    p.add_argument("--cache", type=Path, default=default_cache(), help="cache for dictionaries")
+    p.add_argument(
+        "--server", default=os.environ.get("PACDELTA_SERVER", DEFAULT_SERVER), help="pacdelta server base URL"
+    )
+    p.set_defaults(func=cmd_diff)
 
     p = sub.add_parser("repos", help="list the repositories the server publishes")
     p.add_argument(

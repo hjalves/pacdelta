@@ -9,15 +9,18 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+from compression import zstd
 from pathlib import Path
 
-from pacdelta import client, db, server
+from pacdelta import client, db, diff, server
 from pacdelta.manifest import Index, Manifest, manifest_path, object_path
 from pacdelta.tar import iter_entries, with_owner
 
 DATA = Path(__file__).parent / "data"
 OLD = DATA / "core-old.db"
 NEW = DATA / "core-new.db"
+# valid tar owner fields (uid, gid, uname, gname) of another developer
+OTHER_OWNER = b"001750 \0" * 2 + b"someone".ljust(32, b"\0") + b"users".ljust(32, b"\0")
 
 
 def reown(raw: bytes, owner: bytes) -> bytes:
@@ -156,7 +159,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_patches_reuse_cached_normalized_archives(self):
         mid = self.tmp / "mid.db"
-        mid.write_bytes(reown(OLD.read_bytes(), b"someone".ljust(80, b"\0")))
+        mid.write_bytes(reown(OLD.read_bytes(), OTHER_OWNER))
         self.publish(OLD, mtime=1_700_000_000)
         history = self.out / ".pacdelta" / "history" / "core"
         cached = history / f"{db.sha256(OLD.read_bytes())[:16]}.tar.zst"
@@ -175,6 +178,68 @@ class EndToEnd(unittest.TestCase):
             result = c.sync_repo("core", index)
             self.assertEqual(result.status, "patch" if path == mid else "delta")
             self.assertEqual(self.local(), NEW.read_bytes())
+
+    def reference_diff(self, old: Path, new: Path, old_time: int, new_time: int) -> dict:
+        """The diff as archpkgdb-fetcher computes it: from whole databases, with tarfile."""
+
+        def read(path: Path) -> dict:
+            with tarfile.open(path, "r:gz") as tar:
+                return {
+                    os.path.dirname(m.name): diff.parse_desc(tar.extractfile(m).read().decode())
+                    for m in tar.getmembers()
+                    if m.isfile() and os.path.basename(m.name) == "desc"
+                }
+
+        added, removed = diff.changes(read(old), read(new))
+        sides = [
+            diff.side(t, p.stat().st_size, db.sha256(p.read_bytes())) for p, t in ((old, old_time), (new, new_time))
+        ]
+        return __import__("json").loads(diff.render(*sides, added, removed))
+
+    def test_diff_matches_a_full_comparison(self):
+        mid = self.tmp / "mid.db"
+        mid.write_bytes(reown(OLD.read_bytes(), OTHER_OWNER))  # same packages, other bytes
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(mid, mtime=1_700_003_600)
+        self.publish(NEW, mtime=1_700_007_200)
+        json_ = __import__("json")
+        args = ["diff", "core", "--server", self.server_url, "--cache", str(self.cache), "--dbpath", str(self.dbpath)]
+        out = io.TextIOWrapper(io.BytesIO())
+        with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(client.main([*args, "-o", "-"]), 0)  # latest against the one before
+        got = json_.loads(out.buffer.getvalue())
+        self.assertEqual(got, self.reference_diff(mid, NEW, 1_700_003_600, 1_700_007_200))
+        self.assertTrue(got["added"] and got["removed"])
+        self.assertEqual(got["current"]["modified_at"], "2023-11-15T00:13:20Z")
+        names = {d["name"] for d in got["added"].values()} & {d["name"] for d in got["removed"].values()}
+        self.assertTrue(names)  # updates: removed and added under the same name
+
+        # one file per version, named and dated like pub.archpkg.org's
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(client.main([*args, "--since", "2023-11-14", "--dir", str(self.tmp / "d")]), 0)
+        files = sorted((self.tmp / "d").rglob("*.diff.json.zst"))
+        self.assertEqual(
+            [f.relative_to(self.tmp / "d").as_posix() for f in files],
+            ["2023-11-14/20231114-2313.core.x86_64.db.diff.json.zst",
+             "2023-11-15/20231115-0013.core.x86_64.db.diff.json.zst"],
+        )  # fmt: skip
+        first = json_.loads(zstd.decompress(files[0].read_bytes()))
+        self.assertEqual(first, self.reference_diff(OLD, mid, 1_700_000_000, 1_700_003_600))
+        self.assertEqual((first["added"], first["removed"]), ({}, {}))  # same packages
+        self.assertEqual(files[1].stat().st_mtime, 1_700_007_200)
+
+        # --from/--to: any two versions; a version kept whole (no manifest) is read in full
+        weird = self.tmp / "weird.db"
+        weird.write_bytes(gzip.compress(db.gzip_decompress(OLD.read_bytes()), compresslevel=9, mtime=0))
+        self.publish(weird, mtime=1_700_010_800)
+        target = self.tmp / "x.json.zst"
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            code = client.main([*args, "--from", "2023-11-14T22:13:20", "--to", "2023-11-15T03:00", "-o", str(target)])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json_.loads(zstd.decompress(target.read_bytes())),
+            self.reference_diff(OLD, weird, 1_700_000_000, 1_700_010_800),
+        )
 
     def test_archive_log_and_bulk_import(self):
         staged = self.tmp / "staging" / "core.db"
@@ -317,7 +382,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_stale_mirror_gets_its_own_version(self):
         mid = self.tmp / "mid.db"  # OLD with another owner: same packages, different bytes
-        mid.write_bytes(reown(OLD.read_bytes(), b"someone".ljust(80, b"\0")))
+        mid.write_bytes(reown(OLD.read_bytes(), OTHER_OWNER))
         self.publish(OLD, mtime=1_700_000_000)
         self.publish(mid, mtime=1_700_000_100)
         self.publish(NEW, mtime=1_700_000_200)
@@ -365,7 +430,7 @@ class EndToEnd(unittest.TestCase):
     def test_mirror_ahead_of_server_downloads_from_mirror(self):
         self.publish(OLD, mtime=1_700_000_100)
         self.on_mirror(NEW, 1_700_000_300)  # the server hasn't seen it yet
-        older = reown(OLD.read_bytes(), b"someone".ljust(80, b"\0"))
+        older = reown(OLD.read_bytes(), OTHER_OWNER)
         (self.dbpath / "core.db").write_bytes(older)
         os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
         c = self.mirror_client()

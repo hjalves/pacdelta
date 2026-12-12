@@ -217,6 +217,27 @@ the databases in `/var/lib/pacman/sync`, which it only reads), checks its
 SHA-256 and sets the file's modification time to the official one. No root
 needed.
 
+### Package diffs
+
+`pacdelta diff` writes which packages changed between two versions, in the
+format of pub.archpkg.org's `.db.diff.json.zst` files (archpkgdb-fetcher):
+the two databases' Last-Modified, size and sha256, the packages added or
+rebuilt with their full `desc` metadata, and the packages removed (an update
+is a removal and an addition of the same name). The JSON is byte-for-byte
+what archpkgdb-fetcher writes for the same two databases.
+
+    pacdelta diff extra                                  # the latest version against the one before
+    pacdelta diff extra --from 2026-12-11T23:16 --to 2026-12-12T00:18 -o extra.diff.json.zst
+    pacdelta diff extra -o - | jq '.added | keys'        # uncompressed, to stdout
+    pacdelta diff extra --since 2026-12-01 --dir diffs   # one file per version: diffs/<day>/<time>.extra.x86_64.db.diff.json.zst
+
+`--from` and `--to` pick the versions current at those times. Files are
+named after the newer version's Last-Modified (UTC) and get it as their
+modification time; existing ones are skipped unless `--force`. Only the
+buckets the two versions don't share are downloaded (~150 KiB for two
+consecutive `extra` versions, mostly their manifests). Run on the server,
+`--server file:///srv/www/pacdelta` reads the store directly.
+
 ### With checkupdates
 
 `pacdelta-checkupdates` is a drop-in replacement for `checkupdates` (from
