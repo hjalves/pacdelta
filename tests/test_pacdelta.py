@@ -227,13 +227,38 @@ class EndToEnd(unittest.TestCase):
         files = sorted((self.tmp / "d").rglob("*.diff.json.zst"))
         self.assertEqual(
             [f.relative_to(self.tmp / "d").as_posix() for f in files],
-            ["2023-11-14/20231114-2313.core.x86_64.db.diff.json.zst",
-             "2023-11-15/20231115-0013.core.x86_64.db.diff.json.zst"],
+            ["2023-11-14/20231114-231320.core.x86_64.db.diff.json.zst",
+             "2023-11-15/20231115-001320.core.x86_64.db.diff.json.zst"],
         )  # fmt: skip
         first = json_.loads(zstd.decompress(files[0].read_bytes()))
         self.assertEqual(first, self.reference_diff(OLD, mid, 1_700_000_000, 1_700_003_600))
         self.assertEqual((first["added"], first["removed"]), ({}, {}))  # same packages
         self.assertEqual(files[1].stat().st_mtime, 1_700_007_200)
+
+        # a diff written under the old to-the-minute name counts as written...
+        legacy = self.tmp / "l"
+        (legacy / "2023-11-14").mkdir(parents=True)
+        (legacy / "2023-11-15").mkdir(parents=True)
+        files[0].rename(legacy / "2023-11-14/20231114-2313.core.x86_64.db.diff.json.zst")
+        # ...but one of another version under it does not: that version is still written
+        (legacy / "2023-11-15/20231115-0013.core.x86_64.db.diff.json.zst").write_bytes(
+            (legacy / "2023-11-14/20231114-2313.core.x86_64.db.diff.json.zst").read_bytes()
+        )
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(client.main([*args, "--since", "2023-11-14", "--dir", str(legacy)]), 0)
+        self.assertEqual(
+            sorted(f.relative_to(legacy).as_posix() for f in legacy.rglob("*.diff.json.zst")),
+            ["2023-11-14/20231114-2313.core.x86_64.db.diff.json.zst",
+             "2023-11-15/20231115-0013.core.x86_64.db.diff.json.zst",
+             "2023-11-15/20231115-001320.core.x86_64.db.diff.json.zst"],
+        )  # fmt: skip
+
+        # a name taken by a diff of another version is an error, not a silent skip
+        taken = legacy / "2023-11-15/20231115-001320.core.x86_64.db.diff.json.zst"
+        taken.write_bytes((legacy / "2023-11-14/20231114-2313.core.x86_64.db.diff.json.zst").read_bytes())
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(client.main([*args, "--since", "2023-11-14", "--dir", str(legacy)]), 1)
+        self.assertIn("name clash, not written", err.getvalue())
 
         # --from/--to: any two versions; a version kept whole (no manifest) is read in full
         weird = self.tmp / "weird.db"

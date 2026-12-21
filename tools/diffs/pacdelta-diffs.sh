@@ -1,6 +1,12 @@
 #!/bin/sh
 # Publish package diffs (`pacdelta diff`, format 2) of every repository in a
-# pacdelta store, one file per version: DIR/<YYYY-MM-DD>/<YYYYMMDD-HHMM>.<repo>.x86_64.db.diff.json.zst
+# pacdelta store, one file per version: DIR/<YYYY-MM-DD>/<YYYYMMDD-HHMMSS>.<repo>.x86_64.db.diff.json.zst
+# (UTC, to the second; files before 2026-12-21 are named to the minute,
+# <YYYYMMDD-HHMM>, and still count as written).
+#
+# A name already taken by a diff of another version is an error: pacdelta logs
+# "name clash" and this script exits non-zero, so a version is never skipped
+# without a trace (as 2026-12-20 22:09:58 UTC was, when names went to the minute).
 #
 #   pacdelta-diffs.sh [SINCE [UNTIL]]
 #

@@ -4,10 +4,16 @@
 every version of every repository in a store, each against the version before
 it:
 
-    /srv/www/diffs/<YYYY-MM-DD>/<YYYYMMDD-HHMM>.<repo>.x86_64.db.diff.json.zst
+    /srv/www/diffs/<YYYY-MM-DD>/<YYYYMMDD-HHMMSS>.<repo>.x86_64.db.diff.json.zst
 
-The day and time are the version's (upstream Last-Modified, UTC), and so is the
-file's modification time. On delta.archpkg.org they are at
+The day and time are the version's (upstream Last-Modified, UTC, to the
+second), and so is the file's modification time. Files written before
+2026-12-21 are named to the minute (`<YYYYMMDD-HHMM>`); they are kept and still
+count as written. Names went to the second after two `extra` versions landed in
+the same minute (2026-12-20 22:09:07 and 22:09:58 UTC): the second one's diff
+was skipped as already written, which broke the chain of diffs. A name taken by
+a diff of another version is now an error ("name clash, not written"), and it
+fails the update. On delta.archpkg.org they are at
 <https://delta.archpkg.org/diffs/>. The script runs after each update
 (`ExecStartPost` in the `diffs.conf` drop-in) over the last two days, so it
 writes the new versions and skips the files that exist.

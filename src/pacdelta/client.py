@@ -785,9 +785,23 @@ def diff_versions(client: Client, repo: str, old: Version, new: Version, fmt: in
     return text, summary, downloaded, requests
 
 
-def diff_name(repo: str, version: Version) -> str:
-    """pub.archpkg.org's file name, after the version's Last-Modified (UTC)."""
-    return f"{time.strftime('%Y%m%d-%H%M', time.gmtime(version.time))}.{repo}.{ARCH}.db.diff.json.zst"
+def diff_name(repo: str, version: Version, stamp: str = "%Y%m%d-%H%M%S") -> str:
+    """The diff's file name, after the version's Last-Modified (UTC), to the second:
+    two versions can land in the same minute. Before 2026-12-21 names went to the
+    minute (stamp "%Y%m%d-%H%M"); those files are kept and still count."""
+    return f"{time.strftime(stamp, time.gmtime(version.time))}.{repo}.{ARCH}.db.diff.json.zst"
+
+
+LEGACY_STAMP = "%Y%m%d-%H%M"
+
+
+def diff_target(path: Path) -> str | None:
+    """The sha256 of the database a written diff leads to (format 1 or 2)."""
+    try:
+        doc = json.loads(zstd.decompress(path.read_bytes()))
+    except (OSError, ValueError, zstd.ZstdError):
+        return None
+    return (doc.get("to") or {}).get("sha256") or (doc.get("current") or {}).get("sha256sum")
 
 
 def cmd_diff(args) -> int:
@@ -819,15 +833,37 @@ def cmd_diff(args) -> int:
         pairs = [(old, new)]
 
     single = not (args.since or args.until)
+    status = 0
     for old, new in pairs:
         if single:
             out = args.output or Path(diff_name(args.repo, new))
         else:
             day = time.strftime("%Y-%m-%d", time.gmtime(new.time))
             out = args.dir / day / diff_name(args.repo, new)
-        if str(out) != "-" and out.exists() and not args.force:
-            log(f"{out} exists, skipped (--force to replace)")
-            continue
+        if str(out) != "-" and not args.force:
+            # A diff of this version may be written already, under its name or,
+            # in --dir, under the older to-the-minute name. A file there for
+            # another version is a name clash: an error, never a silent skip.
+            candidates = [out]
+            if not single:
+                candidates.append(out.with_name(diff_name(args.repo, new, LEGACY_STAMP)))
+            done = clash = False
+            for path in candidates:
+                if not path.exists():
+                    continue
+                if diff_target(path) == new.sha256:
+                    log(f"{path} exists, skipped (--force to replace)")
+                    done = True
+                    break
+                if path == out:
+                    clash = True
+            if done:
+                continue
+            if clash:
+                log(f"error: {out} exists for another version than {args.repo} {format_time(new.time)} "
+                    f"({new.sha256[:12]}): name clash, not written")
+                status = 1
+                continue
         text, summary, downloaded, requests = diff_versions(client, args.repo, old, new, args.format)
         if str(out) == "-":
             sys.stdout.buffer.write(text)
@@ -841,7 +877,7 @@ def cmd_diff(args) -> int:
             f"{args.repo} {format_time(old.time)} -> {format_time(new.time)}: {summary} "
             f"({human(downloaded)} in {requests} requests) -> {out}"
         )
-    return 0
+    return status
 
 
 def cmd_repos(args) -> int:
