@@ -529,9 +529,53 @@ class EndToEnd(unittest.TestCase):
         os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
         c = self.mirror_client()
         index, _ = c.fetch_index()
-        self.assertEqual(c.sync_repo("core", index).status, "mirror")
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "mirror")
+        self.assertIn("2023-11-14 22:18:20 UTC, which the pacdelta server doesn't have yet", result.note)
+        self.assertIn("its newest is of 2023-11-14 22:15:00 UTC", result.note)
         self.assertEqual(self.local(), NEW.read_bytes())
         self.assertEqual(os.stat(self.dbpath / "core.db").st_mtime, 1_700_000_300)
+
+    def test_version_the_server_missed_is_explained(self):
+        mid = reown(OLD.read_bytes(), OTHER_OWNER)
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        (self.tmp / "mid.db").write_bytes(mid)
+        self.on_mirror(self.tmp / "mid.db", 1_700_000_100)  # published and replaced between two checks
+        shutil.copy(OLD, self.dbpath / "core.db")
+        os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(self.sync("--mirror", self.mirror_url), 0)
+        self.assertIn("full download: your mirror has the version of 2023-11-14 22:15:00 UTC", out.getvalue())
+        self.assertIn("never saw (it has none between 2023-11-14 22:13:20 UTC and", out.getvalue())
+        self.assertEqual(self.local(), mid)
+
+    def test_history_error_is_explained(self):
+        self.publish(OLD, mtime=1_700_000_000)
+        self.publish(NEW, mtime=1_700_000_200)
+        shutil.rmtree(self.out / "history")
+        self.on_mirror(NEW, 1_700_000_200)
+        shutil.copy(OLD, self.dbpath / "core.db")
+        os.utime(self.dbpath / "core.db", (1_700_000_000, 1_700_000_000))
+        c = self.mirror_client()
+        index, _ = c.fetch_index()
+        result = c.sync_repo("core", index)
+        self.assertEqual(result.status, "mirror")
+        self.assertIn("cannot get the server's list of versions for 2023-11: curl", result.note)
+
+    def test_verbose_explains_the_steps(self):
+        self.publish(OLD)
+        self.publish(NEW, mtime=1_700_000_123)
+        shutil.rmtree(self.out / "patches")
+        for flag, expected in (("-v", True), ("-q", False)):
+            shutil.copy(OLD, self.dbpath / "core.db")
+            with (
+                unittest.mock.patch("sys.stdout", new_callable=io.StringIO),
+                unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+            ):
+                self.assertEqual(self.sync(flag), 0)
+            for text in ("local database", "can start from", "no patch", "not in the local databases"):
+                self.assertEqual(text in err.getvalue(), expected, text)
 
     def test_unreachable_mirror_leaves_database(self):
         self.publish(OLD, mtime=1_700_000_000)

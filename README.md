@@ -162,6 +162,9 @@ for now.)
 
 By default the client uses the public server at https://delta.archpkg.org;
 use `--server URL` or set `PACDELTA_SERVER` for another one.
+When it has to download a whole database, it says why; `-v` explains every
+step (what is installed, what the mirror and the server have, which patch or
+buckets were used).
 `pacdelta check` only fetches `index.json` and reports which databases
 are outdated (exit status 0 if any are).
 
